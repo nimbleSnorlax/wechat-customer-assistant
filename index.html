@@ -159,11 +159,14 @@ main > [data-panel] { display:grid; grid-template-columns:minmax(0,1fr); min-wid
   padding:var(--space-2) var(--space-3); background:var(--tint); border-block-start:1px solid var(--line) }
 .update-strip strong { color:var(--accent); margin-inline-end:auto }
 .update-strip small { flex-basis:100%; margin-inline-start:0; overflow-wrap:anywhere }
-.update-dialog { width:min(32rem,calc(100% - var(--space-5))); max-height:calc(100% - var(--space-5));
+.update-dialog,.group-contact-dialog { width:min(32rem,calc(100% - var(--space-5))); max-height:calc(100% - var(--space-5));
   color:var(--ink); background:var(--panel); border:1px solid var(--line); border-radius:var(--radius-3);
   padding:var(--space-5); box-shadow:var(--shadow) }
-.update-dialog::backdrop { background:var(--drawer-shade) }
+.update-dialog::backdrop,.group-contact-dialog::backdrop { background:var(--drawer-shade) }
 .update-dialog form { display:grid; gap:var(--space-3) }
+.group-contact-dialog[open] { display:grid; gap:var(--space-3) }
+.group-contact-dialog header { display:flex; gap:var(--space-3); align-items:start; justify-content:space-between }
+.group-contact-dialog p:empty,#contact-results:empty { display:none }
 .update-dialog p:empty { display:none }
 .update-dialog progress { display:block; width:100%; accent-color:var(--accent) }
 .release-notes { white-space:pre-wrap; overflow-wrap:anywhere }
@@ -286,6 +289,9 @@ legend { margin-bottom:var(--space-2) }
 .analysis-result .btn { margin-block-start:var(--space-3) }
 .detail-row,.file-row { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--space-3); padding:var(--space-3); border:1px solid var(--line); border-radius:var(--radius-1); overflow-wrap:anywhere }
 .file-row + .file-row,.detail-row + .detail-row { margin-top:var(--space-2) }
+.group-route-row > .input { flex:1 1 12rem; min-width:0 }
+.group-route-actions { display:flex; align-items:center; flex-wrap:wrap; gap:var(--space-2) }
+#group-form { max-width:56rem; width:100% }
 .contact-search input { flex:1 1 12rem }
 .upload { background:var(--surface); border:1px dashed var(--line); border-radius:var(--radius-2); padding:var(--space-5); display:grid; gap:var(--space-3); justify-items:start }
 .upload input { width:100%; min-width:0; overflow:hidden }
@@ -622,7 +628,6 @@ legend { margin-bottom:var(--space-2) }
         </form>
     </section>
     <section data-panel="group" hidden>
-      <div class="settings-grid">
         <form class="card" id="group-form">
           <div class="card-head form-head"><div><h2>自动建群</h2><p class="small">收到符合条件的私聊消息后，当前微信会将发消息的人和指定的对接人拉进同一个群。</p></div></div>
           <div class="panel-body">
@@ -632,8 +637,15 @@ legend { margin-bottom:var(--space-2) }
               <small id="group-switch-hint">后台判断私聊消息是否符合条件，建群时会将微信切到前台。</small>
             </div>
             <div class="field">
-              <span id="group-adviser-label">固定对接人</span>
+              <span id="group-adviser-label">默认对接人</span>
               <div id="group-adviser" role="group" aria-labelledby="group-adviser-label"></div>
+              <small>客户名称未匹配时使用默认对接人。留空时，只按名称规则分配。</small>
+            </div>
+            <div class="field">
+              <span id="group-routes-label">按客户名称分配</span>
+              <small id="group-routes-help">规则「南加」可匹配「南加-xxx」和「项目-南加-xxx」。先查微信备注，再查昵称。匹配多条时优先用较长的关键词。同长度的关键词指向不同对接人时，跳过自动建群。</small>
+              <div id="group-routes" role="group" aria-labelledby="group-routes-label" aria-describedby="group-routes-help"></div>
+              <div><button class="btn sm" id="add-group-route" type="button">添加名称规则</button></div>
             </div>
             <div class="field">
               <label for="group-trigger">什么情况触发建群</label>
@@ -663,20 +675,18 @@ legend { margin-bottom:var(--space-2) }
             <div class="form-actions"><button class="btn primary" id="save-group" type="submit">保存建群设置</button><span class="local-status small" id="group-feedback" role="status"></span></div>
           </div>
         </form>
-        <div class="card">
-          <div class="card-head form-head">
-            <div><h2>选择对接人</h2><p class="small">从微信通讯录选一位加入新群的对接人。</p></div>
-          </div>
-          <div class="panel-body">
-            <form id="contact-form" class="inline contact-search">
-              <input class="input" id="contact-query" type="search" aria-label="搜索联系人" placeholder="输入联系人昵称或备注" maxlength="100" required>
-              <button class="btn" id="contact-search" type="submit">搜索</button>
-            </form>
-            <p class="small" id="contact-feedback" role="status"></p>
-            <div id="contact-results"></div>
-          </div>
-        </div>
-      </div>
+        <dialog class="group-contact-dialog" id="group-contact-dialog" aria-labelledby="group-contact-heading">
+          <header>
+            <h2 id="group-contact-heading">选择默认对接人</h2>
+            <button class="btn sm" id="close-group-contact" type="button">关闭</button>
+          </header>
+          <form id="contact-form" class="inline contact-search">
+            <input class="input" id="contact-query" type="search" aria-label="搜索联系人" placeholder="输入联系人昵称或备注" maxlength="100" required autofocus>
+            <button class="btn" id="contact-search" type="submit">搜索</button>
+          </form>
+          <p class="small" id="contact-feedback" role="status"></p>
+          <div id="contact-results"></div>
+        </dialog>
     </section>
     <section data-panel="knowledge" class="history-library" hidden>
       <div class="card knowledge-history">
@@ -837,6 +847,8 @@ const openViews = ["setup"];
 let conversations = [], styleConversationsLoaded = false, styleConversationsLoading = false;
 let recordKind = "reply", nextRecord = null, recordTicket = 0, recordLoading = false, readingOlderRecords = false;
 let groupAdviser = null, contacts = [], modelHasKey = null;
+let groupRoutes = [], groupContactTarget = null, groupContactReturn = null;
+const maxGroupRoutes = 50;
 let contactQueryTicket = 0, localAccountId = "";
 let replyTargets = [], replyContacts = [];
 let replyTagSelection = new Set(), replyTagDirectory = null;
@@ -1802,34 +1814,95 @@ function renderGroupAdviser() {
   if (groupAdviser) {
     const remove = action("移除","btn sm",() => {
       groupAdviser = null;
-      $("group-enabled").checked = false;
+      if (!groupRoutes.some(route => route.adviser)) $("group-enabled").checked = false;
       renderGroupAdviser();
-      renderContacts();
-      note("group-feedback","对接人已移除，保存后关闭自动建群。");
-      $("contact-query").focus();
+      note("group-feedback","默认对接人已移除，保存后生效。");
     });
     remove.setAttribute("aria-label","移除对接人");
-    row.append(element("strong","",privacy ? "已选择对接人" : groupAdviser.name),remove);
+    row.append(element("strong","",privacy ? "已选择对接人" : groupAdviser.name),
+      action("更换","btn sm",event => pickGroupAdviser(null,event.currentTarget)),remove);
   } else {
     row.append(element("span","small","尚未选择"),
-      action("选择对接人","btn sm",() => $("contact-query").focus()));
+      action("选择对接人","btn sm",event => pickGroupAdviser(null,event.currentTarget)));
   }
   $("group-adviser").replaceChildren(row);
 }
 
-function changeGroupAdviser(person) {
-  groupAdviser = person;
-  renderGroupAdviser();
+function pickGroupAdviser(route = null, opener = document.activeElement) {
+  const dialog = $("group-contact-dialog");
+  groupContactTarget = route;
+  groupContactReturn = opener;
+  $("contact-query").value = "";
   renderContacts();
-  note("group-feedback","对接人已选定，保存后生效。");
+  dialog.showModal();
   $("contact-query").focus();
 }
 
+function renderGroupRoutes() {
+  $("group-routes").replaceChildren(...groupRoutes.map((route,index) => {
+    const row = element("div","detail-row group-route-row");
+    const name = element("input","input");
+    name.type = privacy ? "password" : "text";
+    name.value = route.name;
+    name.maxLength = 80;
+    name.autocomplete = "off";
+    name.placeholder = "客户名称关键词，例如 南加";
+    name.setAttribute("aria-label","客户名称关键词 " + (index + 1));
+    name.addEventListener("input",() => { route.name = name.value; });
+    const actions = element("div","group-route-actions");
+    const choose = action(route.adviser ? "更换" : "选择对接人","btn sm",
+      event => pickGroupAdviser(route,event.currentTarget));
+    choose.setAttribute("aria-label","为规则 " + (index + 1) + " 选择对接人");
+    const remove = action("移除","btn sm",() => {
+      groupRoutes = groupRoutes.filter(item => item !== route);
+      if (!groupAdviser && !groupRoutes.some(item => item.adviser)) $("group-enabled").checked = false;
+      renderGroupRoutes();
+      note("group-feedback","名称规则已移除，保存后生效。");
+      $("add-group-route").focus();
+    });
+    remove.setAttribute("aria-label","移除名称规则 " + (index + 1));
+    if (route.adviser) actions.append(element("strong","",privacy ? "已选择对接人" : route.adviser.name));
+    actions.append(choose,remove);
+    row.append(name,actions);
+    return row;
+  }));
+  $("add-group-route").disabled = groupRoutes.length >= maxGroupRoutes;
+}
+
+function renderGroupContactHeading() {
+  const route = groupContactTarget;
+  note("group-contact-heading", route ? (!privacy && route.name.trim()
+    ? "为「" + route.name.trim() + "」选择对接人" : "选择名称规则的对接人") : "选择默认对接人");
+}
+
+$("add-group-route").addEventListener("click",() => {
+  if (groupRoutes.length >= maxGroupRoutes) return;
+  const route = {name:"", adviser:null};
+  groupRoutes.push(route);
+  renderGroupRoutes();
+  $("group-routes").lastElementChild.querySelector("input").focus();
+});
+
+function changeGroupAdviser(person) {
+  if (groupContactTarget) {
+    groupContactTarget.adviser = person;
+    renderGroupRoutes();
+    groupContactReturn = $("group-routes").children[groupRoutes.indexOf(groupContactTarget)].querySelector("button");
+  } else {
+    groupAdviser = person;
+    renderGroupAdviser();
+    groupContactReturn = $("group-adviser").querySelector("button");
+  }
+  note("group-feedback","对接人已选定，保存后生效。");
+  $("group-contact-dialog").close();
+}
+
 function renderContacts() {
+  renderGroupContactHeading();
   $("contact-results").replaceChildren(...contacts.map(person => {
     const row = element("div","detail-row");
     const isOwner = person.id === localAccountId;
-    const selected = groupAdviser?.id === person.id;
+    const selected = (groupContactTarget ? groupContactTarget.adviser : groupAdviser)?.id === person.id;
     const choose = action(isOwner ? "当前微信" : selected ? "已选为对接人" : "设为对接人",
       "btn sm",() => changeGroupAdviser(person));
     choose.disabled = isOwner || selected;
@@ -1985,7 +2058,9 @@ async function loadSettings() {
     if (!settingsReady) $("style-model").checked = Boolean(data.reply.baseUrl && data.reply.model);
     loadSetupFields(data.reply);
     $("group-name").value = data.group.name;
+    if ($("group-contact-dialog").open) $("group-contact-dialog").close();
     groupAdviser = data.group.adviser || null;
+    groupRoutes = data.group.adviserRoutes || [];
     $("group-enabled").checked = Boolean(data.group.enabled);
     $("group-trigger").value = data.group.triggerRule || "";
     $("group-welcome").value = data.group.welcome || "";
@@ -1999,6 +2074,7 @@ async function loadSettings() {
     loadVisibleModelPicker();
     renderTone();
     renderGroupAdviser();
+    renderGroupRoutes();
     if (data.group.reviewScope) note("group-feedback","建群范围已改为符合条件的私聊消息。请确认对接人和条件，再开启并保存。");
   } catch(error) {
     note("reply-feedback",error.message,true);
@@ -2164,17 +2240,25 @@ $("preview-form").addEventListener("submit",event => {
 $("group-form").addEventListener("submit",event => {
   event.preventDefault();
   if (!settingsReady) return;
-  if ($("group-enabled").checked && !groupAdviser) {
-    note("group-feedback","请先选择一位对接人。",true);
-    $("contact-query").focus();
+  const incomplete = groupRoutes.findIndex(route => !route.name.trim() || !route.adviser);
+  if (incomplete >= 0) {
+    note("group-feedback","请为每条规则填写名称关键词，并选择对接人。",true);
+    if (!groupRoutes[incomplete].name.trim()) $("group-routes").children[incomplete].querySelector("input").focus();
+    else pickGroupAdviser(groupRoutes[incomplete]);
+    return;
+  }
+  if ($("group-enabled").checked && !groupAdviser && !groupRoutes.length) {
+    note("group-feedback","请选择默认对接人或添加名称规则。",true);
+    $("add-group-route").focus();
     return;
   }
   pending($("save-group"),"正在保存",async () => {
     const adviser = groupAdviser;
+    const adviserRoutes = groupRoutes.map(route => ({name:route.name.trim(), adviser:route.adviser}));
     try {
       const saved = await jsonRequest("/api/settings/group","PUT",{
         name:$("group-name").value, enabled:$("group-enabled").checked,
-        triggerRule:$("group-trigger").value, welcome:$("group-welcome").value, adviser
+        triggerRule:$("group-trigger").value, welcome:$("group-welcome").value, adviser, adviserRoutes
       });
       savedAutomation.group = Boolean(saved.enabled);
       paintAutomationStatus("group");
@@ -2203,23 +2287,45 @@ $("group-test").addEventListener("click",() => {
     } catch(error) { note("group-test-feedback",error.message,true); }
   });
 });
-$("contact-form").addEventListener("submit",event => {
+$("close-group-contact").addEventListener("click",() => $("group-contact-dialog").close());
+$("group-contact-dialog").addEventListener("close",() => {
+  ++contactQueryTicket;
+  contacts = [];
+  $("contact-results").replaceChildren();
+  note("contact-feedback","");
+  const button = $("contact-search");
+  button.disabled = false;
+  button.textContent = "搜索";
+  button.removeAttribute("aria-busy");
+  if (groupContactReturn?.isConnected) groupContactReturn.focus();
+  groupContactReturn = groupContactTarget = null;
+});
+$("contact-form").addEventListener("submit",async event => {
   event.preventDefault();
+  const button = $("contact-search");
+  if (!$("group-contact-dialog").open || button.disabled) return;
   const ticket = ++contactQueryTicket;
   contacts = [];
   renderContacts();
   note("contact-feedback","");
-  pending($("contact-search"),"搜索中",async () => {
-    try {
-      const results = await request("/api/contacts?q=" + encodeURIComponent($("contact-query").value));
-      if (ticket !== contactQueryTicket) return;
-      contacts = results;
-      renderContacts();
-      note("contact-feedback",contacts.length ? "找到 " + contacts.length + " 个联系人。" : "没有找到匹配的联系人。");
-    } catch(error) {
-      if (ticket === contactQueryTicket) note("contact-feedback",error.message,true);
+  button.disabled = true;
+  button.textContent = "搜索中";
+  button.setAttribute("aria-busy","true");
+  try {
+    const results = await request("/api/contacts?q=" + encodeURIComponent($("contact-query").value));
+    if (ticket !== contactQueryTicket) return;
+    contacts = results;
+    renderContacts();
+    note("contact-feedback",contacts.length ? "找到 " + contacts.length + " 个联系人。" : "没有找到匹配的联系人。");
+  } catch(error) {
+    if (ticket === contactQueryTicket) note("contact-feedback",error.message,true);
+  } finally {
+    if (ticket === contactQueryTicket) {
+      button.disabled = false;
+      button.textContent = "搜索";
+      button.removeAttribute("aria-busy");
     }
-  });
+  }
 });
 let savedBaseTone = null, savedLearnedTone = null, savedMimicTone = null;
 let historyJobState = "idle", historyStatusTimer, historyStatusBusy = false;

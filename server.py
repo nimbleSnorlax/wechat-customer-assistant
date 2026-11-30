@@ -106,7 +106,7 @@ DEFAULTS = {
     },
     "group": {
         "name": "项目沟通-{客户}",
-        "enabled": False, "adviser": None,
+        "enabled": False, "adviser": None, "adviserRoutes": [],
         "triggerRule": "客户明确说出想办理的服务、需要具体方案或报价，或希望安排顾问跟进。只打招呼、泛泛问价或仍在考虑时不建群。",
         "welcome": "您好，已经为您安排了专业顾问。有任何问题，您可以随时联系顾问，也可以在群里联系我。",
     },
@@ -242,7 +242,7 @@ def normalize_group_settings(saved):
             group["adviser"] = legacy
         group["reviewScope"] = bool(saved.get("enabled"))
         group["enabled"] = False
-    group["enabled"] = bool(group["enabled"] and group["adviser"])
+    group["enabled"] = bool(group["enabled"] and (group["adviser"] or group["adviserRoutes"]))
     return group
 
 
@@ -444,6 +444,35 @@ def group_contact(item):
     return {"id": identifier, "name": name}
 
 
+def group_name_key(name):
+    return unicodedata.normalize("NFKC", name).strip().casefold() if isinstance(name, str) else ""
+
+
+def configured_group_adviser(item, profile):
+    adviser = group_contact(item)
+    native = NATIVE_CONTACT_ID.fullmatch(adviser["id"])
+    if adviser["id"] == profile or native and native[1].casefold() == native[2].casefold():
+        raise AppError("请从通讯录选择当前微信以外的对接人。")
+    return adviser
+
+
+def configured_adviser_routes(items, profile):
+    if not isinstance(items, list):
+        raise AppError("按名称分配的规则格式有误。")
+    if len(items) > 50:
+        raise AppError("最多可配置 50 条按名称分配的规则。")
+    routes = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise AppError("按名称分配的规则格式有误。")
+        name = text_field(item.get("name"), 80, "名称关键词", True)
+        key = group_name_key(name)
+        if key in routes:
+            raise AppError(f"名称关键词「{name}」已配置，请保留一条规则。")
+        routes[key] = {"name": name, "adviser": configured_group_adviser(item.get("adviser"), profile)}
+    return list(routes.values())
+
+
 def configured_reply_contacts(items):
     if not isinstance(items, list) or len(items) > 20:
         raise AppError("最多可配置 20 位自动回复联系人。")
@@ -633,16 +662,15 @@ def save_settings(section, value, *, completing_setup=False):
         if not isinstance(enabled, bool):
             raise AppError("建群开关配置有误。")
         adviser = value.get("adviser", previous["adviser"])
+        profile = history_profile()
         if adviser is not None:
-            adviser = group_contact(adviser)
-            native = NATIVE_CONTACT_ID.fullmatch(adviser["id"])
-            if adviser["id"] == history_profile() or native and native[1].casefold() == native[2].casefold():
-                raise AppError("请从通讯录选择当前微信以外的对接人。")
-        if enabled and not adviser:
-            raise AppError("开启自动建群前，请选择一位对接人。")
+            adviser = configured_group_adviser(adviser, profile)
+        routes = configured_adviser_routes(value.get("adviserRoutes", previous["adviserRoutes"]), profile)
+        if enabled and not (adviser or routes):
+            raise AppError("开启自动建群前，请选择默认对接人或添加一条按名称分配的规则。")
         value = {
             "name": text_field(value.get("name", ""), 80, "群名模板", True),
-            "adviser": adviser, "enabled": enabled,
+            "adviser": adviser, "adviserRoutes": routes, "enabled": enabled,
             "triggerRule": text_field(value.get("triggerRule", previous["triggerRule"]), 1500, "触发条件", True),
             "welcome": text_field(value.get("welcome", previous["welcome"]), 1000, "群内欢迎语", True),
         }
@@ -1840,7 +1868,7 @@ def automation_revision(settings, catalog=None):
 
 def automation_readiness(reply, group, selected_targets, catalog):
     model_ready = bool(reply["baseUrl"] and reply["model"])
-    group_ready = bool(group["enabled"] and group["adviser"] and model_ready and not background_source_error())
+    group_ready = bool(group["enabled"] and model_ready and not background_source_error())
     reply_ready = bool(reply["enabled"] and (selected_targets or test_contact_waiting(reply))
                        and (reply["mode"] == "fixed" or model_ready)
                        and not background_configuration_error(reply, selected_targets, catalog))
@@ -1892,13 +1920,10 @@ def group_runtime(resolve=False):
         return item | {"alias": match[2]}
     customers = []
     if group_ready:
-        adviser = resolve_contact(group["adviser"])
-        if adviser["alias"].casefold() == owner["alias"].casefold():
-            raise AppError("请从通讯录选择当前微信以外的对接人。", 409)
         # The desktop worker's existing protocol resolves only verified incoming senders.
         with BACKGROUND_LOCK:
             if BACKGROUND_INBOX["revision"] == (result["revision"], profile):
-                customers = [item["groupCustomer"] | {"adviser": adviser}
+                customers = [item["groupCustomer"] | {"adviser": item["groupAdviser"]}
                              for item in BACKGROUND_INBOX["pending"].values() if item.get("groupEligible")]
     targets = [resolve_contact(item) for item in selected_targets] if reply_ready else []
     if any(item["alias"].casefold() == owner["alias"].casefold() for item in targets):
@@ -1929,6 +1954,29 @@ def background_contact_index(contacts):
         else:
             direct.add(identifier)
     return direct, aliases, owners
+
+
+def select_group_adviser(customer, routes, default):
+    for name in (customer["name"], customer.get("nickname")):
+        normalized = group_name_key(name)
+        matches = [(len(keyword), adviser) for keyword, adviser in routes.items() if keyword in normalized]
+        if matches:
+            longest = max(length for length, _ in matches)
+            advisers = {adviser["id"]: adviser for length, adviser in matches if length == longest}
+            return next(iter(advisers.values())) if len(advisers) == 1 else None
+    return default
+
+
+def verify_group_adviser(adviser, owner_alias, cached):
+    identifier = adviser["id"]
+    if identifier not in cached:
+        native = NATIVE_CONTACT_ID.fullmatch(identifier)
+        contact = {"alias": native[2]} if native else history_private_contact(identifier)
+        alias = contact["alias"] if contact else ""
+        if not alias or alias.casefold() == owner_alias:
+            return None
+        cached[identifier] = alias
+    return adviser | {"alias": cached[identifier]}
 
 
 def read_background_texts(owner, chats, context_chats=(), context_limit=DEFAULTS["reply"]["contextMessages"]):
@@ -2010,26 +2058,26 @@ def next_background_message(revision):
             return None
         reply_ids, reply_aliases, reply_owners = background_contact_index(targets if reply_ready else [])
         waiting_for_test_contact = reply_ready and not targets and test_contact_waiting(reply)
-        adviser_id = group["adviser"]["id"] if group_ready else ""
-        adviser_native = NATIVE_CONTACT_ID.fullmatch(adviser_id)
-        native_owners = reply_owners | ({adviser_native[1].casefold()} if adviser_native else set())
+        routes = ({group_name_key(route["name"]): route["adviser"] for route in group["adviserRoutes"]}
+                  if group_ready else {})
+        default_adviser = group["adviser"] if group_ready else None
+        advisers = list(routes.values()) + ([default_adviser] if default_adviser else [])
+        adviser_ids, adviser_aliases, adviser_owners = background_contact_index(advisers)
+        adviser_names = {group_name_key(adviser["name"]) for adviser in advisers}
+        native_owners = reply_owners | adviser_owners
         profile = history_profile()
         key = (revision, profile)
         first = key != inbox["revision"]
         owner_alias = inbox.get("ownerAlias", "")
         owner_name = inbox.get("ownerName", "")
-        adviser_alias = inbox.get("adviserAlias", "")
         if first:
             owner = history_private_contact(profile) if native_owners or group_ready else None
             owner_alias = owner["alias"].casefold() if owner else ""
-            owner_name = owner["name"].casefold() if owner else ""
+            owner_name = group_name_key(owner["name"]) if owner else ""
             if native_owners and native_owners != {owner_alias}:
                 raise AppError("本机查询工具的微信账号与通讯录不一致。", 409)
-            if group_ready:
-                adviser = history_private_contact(adviser_id) if not adviser_native else None
-                adviser_alias = adviser_native[2].casefold() if adviser_native else (adviser["alias"].casefold() if adviser else "")
-                if not owner_alias or not adviser_alias or owner_alias == adviser_alias:
-                    raise AppError("无法核对当前微信和对接人的账号，请重新选择对接人。", 409)
+            if group_ready and not owner_alias:
+                raise AppError("无法核对当前微信账号。", 409)
         sessions = wechat_cli("sessions", "--limit", 200, "--format", "json", timeout=12)
         if not isinstance(sessions, list):
             raise AppError("后台接收暂时无法读取会话。", 503)
@@ -2037,7 +2085,7 @@ def next_background_message(revision):
         ready_at_start = set()
         if first:
             inbox.update(revision=key, started=now, seen={}, pending={}, contacts={},
-                         ownerAlias=owner_alias, ownerName=owner_name, adviserAlias=adviser_alias)
+                         ownerAlias=owner_alias, ownerName=owner_name, adviserAccounts={})
             with closing(database()) as connection:
                 ready_at_start = {row["id"] for row in connection.execute(
                     "SELECT id FROM reply_jobs WHERE state='ready' AND revision=?", (revision,))}
@@ -2067,7 +2115,7 @@ def next_background_message(revision):
                     or row.get("msg_type") != "文本" or not 0 < len(text) <= 2800):
                 seen[chat] = fingerprint
                 continue
-            check_group = group_ready and not reconnecting and chat != adviser_id
+            check_group = group_ready and not reconnecting and chat not in adviser_ids
             if (reply_aliases or check_group or waiting_for_test_contact and not reconnecting) and chat not in known_contacts:
                 if lookups >= 3:
                     continue
@@ -2086,9 +2134,19 @@ def next_background_message(revision):
                           })
             if test_match:
                 reply_id = chat
-            customer = person if check_group and alias and alias not in (owner_alias, adviser_alias) else None
-            if customer and customer["name"].casefold() in {owner_name, group["adviser"]["name"].casefold()}:
-                customer = None
+            adviser = None
+            if (check_group and alias and alias != owner_alias and alias not in adviser_aliases
+                    and group_name_key(person["name"]) not in adviser_names
+                    and group_name_key(person["name"]) != owner_name):
+                configured = select_group_adviser(person, routes, default_adviser)
+                if configured:
+                    try:
+                        adviser = verify_group_adviser(configured, owner_alias, inbox["adviserAccounts"])
+                    except AppError:
+                        continue
+                    if adviser and adviser["alias"].casefold() == alias:
+                        adviser = None
+            customer = person if adviser else None
             if reconnecting:
                 event = hashlib.sha256(f"background\n{chat}\n{stamp}\n{text_hash}".encode()).hexdigest()
                 if not reply_id or event not in ready_at_start:
@@ -2098,11 +2156,11 @@ def next_background_message(revision):
                 seen[chat] = fingerprint
                 continue
             if len(candidates) < 6:
-                candidates[chat] = (fingerprint, reply_id, customer, person if test_match else None)
+                candidates[chat] = (fingerprint, reply_id, customer, adviser, person if test_match else None)
         if candidates:
-            context_chats = [chat for chat, (_, reply_id, _, _) in candidates.items() if reply_id and reply["mode"] == "model"]
+            context_chats = [chat for chat, (_, reply_id, _, _, _) in candidates.items() if reply_id and reply["mode"] == "model"]
             verified = read_background_texts(profile, list(candidates), context_chats, reply["contextMessages"])
-            for chat, (fingerprint, reply_id, customer, test_sender) in candidates.items():
+            for chat, (fingerprint, reply_id, customer, adviser, test_sender) in candidates.items():
                 row = verified.get(chat)
                 stamp = fingerprint[0]
                 if not isinstance(row, dict) or row.get("timestamp") != stamp:
@@ -2123,6 +2181,7 @@ def next_background_message(revision):
                 group_id = customer["id"] if customer else None
                 pending[chat] = {"customerId": group_id or reply_id, "groupCustomerId": group_id,
                                  "groupCustomer": customer,
+                                 "groupAdviser": adviser,
                                  "formerGroupId": f"uia:{owner_alias}:{customer['alias']}" if customer else None,
                                  "replyCustomerId": reply_id, "eventId": event, "message": text,
                                  "lastTextHash": text_hash, "conversation": row.get("context", []) if reply_id else []}
@@ -2158,7 +2217,7 @@ def build_group_plan(value):
     group = settings["group"]
     identifier = text_field(value.get("customerId", ""), 128, "客户编号", True)
     revision = value.get("revision")
-    if not group["enabled"] or not group["adviser"] or revision != automation_revision(settings):
+    if not group["enabled"] or revision != automation_revision(settings):
         return {"plan": None}
     message = text_field(value.get("message", ""), 2800, "客户消息", True)
     with BACKGROUND_LOCK:
@@ -2185,7 +2244,7 @@ def build_group_plan(value):
         if not cursor.rowcount:
             return {"plan": None}
     return {"plan": {"id": receipt, "groupName": group_name, "welcome": group["welcome"],
-                     "adviserId": group["adviser"]["id"]}}
+                     "adviserId": item["groupAdviser"]["id"]}}
 
 
 def finish_group_plan(value):
