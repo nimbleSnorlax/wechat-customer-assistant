@@ -466,9 +466,14 @@ def moments_receipt(config_path, profile, caption, files, since, visibility):
                 if media and all(item.findtext("is_finished") == "true" for item in media):
                     return {"available": True, "receipt": str(tid)}
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='SnsErrorMessage'").fetchone():
-                errors = db.execute("SELECT CAST(packed_info_data AS BLOB) FROM SnsErrorMessage "
-                                    "WHERE creat_time>=? AND COALESCE(tid,0)=0 ORDER BY creat_time DESC LIMIT 50", (since,))
-                for (packed,) in errors:
+                columns = {column[1] for column in db.execute("PRAGMA table_info(SnsErrorMessage)")}
+                code_column = "error_type" if "error_type" in columns else "NULL"
+                errors = db.execute(
+                    f"SELECT {code_column}, CAST(packed_info_data AS BLOB) FROM SnsErrorMessage "
+                    "WHERE creat_time>=? AND COALESCE(tid,0)=0 ORDER BY creat_time DESC LIMIT 50", (since,)
+                )
+                single_video = len(expected) == 1 and expected[0].lower().endswith(".mp4")
+                for code, packed in errors:
                     data = packed or b""
                     start = data.find(b"<publish_data>")
                     end = data.find(b"</publish_data>", start + 1)
@@ -478,8 +483,14 @@ def moments_receipt(config_path, profile, caption, files, since, visibility):
                         post = ElementTree.fromstring(data[start:end + len(b"</publish_data>")])
                     except ElementTree.ParseError:
                         continue
-                    if matching_media(post):
-                        return {"available": True, "receipt": "", "failed": True}
+                    media = matching_media(post)
+                    if media:
+                        return {
+                            "available": True, "receipt": "", "failed": True,
+                            "errorCode": code,
+                            "uploadComplete": all(item.findtext("is_finished") == "true" for item in media),
+                            "videoDurationZero": single_video and media[0].findtext("duration") == "0",
+                        }
     finally:
         app.cache.cleanup()
     return {"available": True, "receipt": ""}

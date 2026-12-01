@@ -2399,7 +2399,14 @@ def find_moments_receipt(owner, submission):
     except AppError:
         return ""
     if result.get("failed"):
-        raise MomentsDeliveryBlocked("微信记录显示本次发表失败，素材已保留。")
+        code = result.get("errorCode")
+        error = f"（错误码 {code}）" if type(code) is int else ""
+        message = f"微信确认本次发表失败{error}。"
+        if result.get("uploadComplete"):
+            message += "素材已上传。"
+        if result.get("videoDurationZero"):
+            message += "微信记录的视频时长为 0 秒。"
+        raise MomentsDeliveryBlocked(message + "群素材已保留。")
     return result.get("receipt", "")
 
 
@@ -2661,7 +2668,7 @@ def run_moments_task(run_id, settings):
             details["message"] = "有一条正在等待微信回执，下次执行会先核对。"
         elif "blocked" in outcomes:
             state = "blocked"
-            details["message"] = "部分候选未能提交给微信，素材已保留。"
+            details["message"] = "部分候选未完成发布，素材已保留。"
         elif "material_missing" in outcomes:
             state = "material_missing"
             details["message"] = "部分候选的原素材暂不可用，已保留对应群消息的位置。"
