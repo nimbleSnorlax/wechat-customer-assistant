@@ -77,6 +77,8 @@ small,.small { font-size:var(--small); color:var(--muted) }
 .menu-ai::after { inset:.42rem; border:1px solid; border-radius:50% }
 .menu-group::before { inset:.11rem auto auto .34rem; width:.44rem; height:.44rem; border:1px solid; border-radius:50% }
 .menu-group::after { inset:.62rem .13rem .08rem; border:1px solid; border-radius:.36rem .36rem .15rem .15rem }
+.menu-moments::before { inset:.22rem .08rem .15rem; border:1px solid; border-radius:.18rem }
+.menu-moments::after { inset:.39rem; border:1px solid; border-radius:50% }
 .menu-book::before { inset:.12rem .1rem .13rem; border:1px solid; border-radius:.12rem }
 .menu-book::after { inset:.19rem auto .19rem 50%; border-inline-start:1px solid }
 .workspace-header { background:var(--panel); position:sticky; inset-block-start:0; z-index:10; border-block-end:1px solid var(--line) }
@@ -174,6 +176,21 @@ main > [data-panel] { display:grid; grid-template-columns:minmax(0,1fr); min-wid
 .card-head { padding:var(--space-4); display:flex; gap:var(--space-3); justify-content:space-between; align-items:start; flex-wrap:wrap }
 .card-head h2 + p { margin-top:var(--space-1) }
 .panel-body { padding:var(--space-4); display:grid; gap:var(--space-4) }
+.moments-layout { display:grid; align-content:start; gap:var(--space-3); width:min(100%,70rem); min-width:0 }
+.moments-controls { display:grid; align-items:start; gap:var(--space-3); grid-template-columns:repeat(2,minmax(0,1fr)) }
+.moments-add-group { flex-wrap:nowrap }
+.moments-add-group input { flex:1; min-width:0 }
+.moments-add-group button { flex:none }
+.moments-selected-groups { display:flex; flex-wrap:wrap; gap:var(--space-1); margin:0; padding:0; list-style:none }
+.moments-selected-groups:empty { display:none }
+.moments-selected-group { display:inline-flex; align-items:center; gap:var(--space-2); min-width:0;
+  padding-inline-start:var(--space-2); border:1px solid var(--line); border-radius:var(--radius-2); background:var(--surface) }
+.moments-selected-group span { overflow-wrap:anywhere }
+.moments-execution { gap:var(--space-2) }
+.moments-group-list { display:grid; gap:var(--space-1); max-height:12rem; overflow:auto }
+.moments-group-list .choice { padding:var(--space-1) var(--space-2); overflow-wrap:anywhere }
+.moments-daily-limit { max-width:10rem }
+@media(max-width:34rem) { .moments-controls { grid-template-columns:minmax(0,1fr) } }
 .settings-grid { display:grid; gap:var(--space-4) }
 .history-library { grid-template-rows:auto minmax(0,1fr); gap:var(--space-4) }
 .knowledge-history { display:grid; align-items:start; gap:var(--space-3); padding:var(--space-4) }
@@ -351,6 +368,7 @@ legend { margin-bottom:var(--space-2) }
       <button type="button" data-view="reply" title="回复设置"><span class="nav-icon menu-reply" aria-hidden="true"></span><span class="nav-label">回复设置</span></button>
       <button type="button" data-view="ai" title="AI 配置"><span class="nav-icon menu-ai" aria-hidden="true"></span><span class="nav-label">AI 配置</span></button>
       <button type="button" data-view="group" title="建群设置"><span class="nav-icon menu-group" aria-hidden="true"></span><span class="nav-label">建群设置</span></button>
+      <button type="button" data-view="moments" title="朋友圈"><span class="nav-icon menu-moments" aria-hidden="true"></span><span class="nav-label">朋友圈</span></button>
       <button type="button" data-view="knowledge" title="知识库"><span class="nav-icon menu-book" aria-hidden="true"></span><span class="nav-label">知识库</span></button>
     </nav>
   </aside>
@@ -512,17 +530,18 @@ legend { margin-bottom:var(--space-2) }
       </form>
     </section>
     <section data-panel="operations" hidden>
-      <section class="card" aria-label="成功的运行记录">
+      <section class="card" aria-label="运行记录">
         <div class="operation-tools">
           <div class="inline" role="group" aria-label="记录类型">
             <button class="btn" type="button" data-record-kind="reply" aria-pressed="true">自动回复记录</button>
             <button class="btn" type="button" data-record-kind="group" aria-pressed="false">建群记录</button>
+            <button class="btn" type="button" data-record-kind="moments" aria-pressed="false">朋友圈记录</button>
           </div>
           <button class="btn sm" type="button" id="refresh-records">刷新</button>
         </div>
         <p class="small operation-count" id="record-count" role="status">正在读取运行记录</p>
         <div class="empty" id="record-empty" hidden><h3 id="record-empty-title"></h3><p id="record-empty-text"></p></div>
-        <ul class="operation-list" id="operation-list" aria-label="成功记录"></ul>
+        <ul class="operation-list" id="operation-list" aria-label="运行结果"></ul>
         <button class="btn sm more" type="button" id="more-records" hidden>查看更多</button>
       </section>
     </section>
@@ -688,6 +707,57 @@ legend { margin-bottom:var(--space-2) }
           <div id="contact-results"></div>
         </dialog>
     </section>
+    <section data-panel="moments" hidden>
+      <div class="moments-layout">
+        <form class="card" id="moments-settings-form">
+          <div class="card-head form-head"><div><h2>朋友圈设置</h2><p class="small">多个来源群共用每日发布上限。</p></div></div>
+          <div class="panel-body">
+            <div class="moments-controls">
+              <div class="field">
+                <label for="moments-group-name">来源群</label>
+                <div class="inline moments-add-group">
+                  <input class="input" id="moments-group-name" type="text" maxlength="160" placeholder="输入完整群名">
+                  <button class="btn" id="moments-add-group" type="button">添加群名</button>
+                </div>
+                <div class="form-actions">
+                  <button class="btn" id="moments-load-groups" type="button">读取微信群</button>
+                  <span class="small" id="moments-selected-count">已选择 0 个群</span>
+                </div>
+                <ul class="moments-selected-groups" id="moments-selected-groups" aria-label="已选来源群"></ul>
+                <label for="moments-start-date">首次读取日期</label>
+                <input class="input moments-daily-limit" id="moments-start-date" type="date" required>
+                <small>新来源群从该日读取，读过的群继续上次进度。</small>
+                <div class="field" id="moments-group-picker" hidden>
+                  <input class="input" id="moments-group-search" type="search" placeholder="搜索微信群" aria-label="搜索微信群">
+                  <div class="moments-group-list" id="moments-group-list" role="group" aria-label="可选微信群"></div>
+                </div>
+              </div>
+              <div class="field moments-execution">
+                <label for="moments-daily-limit">每天最多发布（条）</label>
+                <input class="input moments-daily-limit" type="number" id="moments-daily-limit" min="1" step="1" value="3" required>
+                <label for="moments-visibility">可见范围</label>
+                <select id="moments-visibility" class="input">
+                  <option value="">请选择</option>
+                  <option value="public">公开</option>
+                  <option value="private">仅自己可见</option>
+                </select>
+                <label class="choice"><input id="moments-schedule-enabled" type="checkbox">每天定时执行</label>
+                <label for="moments-schedule-time">执行时间（电脑本地时间）</label>
+                <input class="input moments-daily-limit" id="moments-schedule-time" type="time" value="09:00" disabled required>
+                <small>定时执行时需保持工作台运行、电脑版微信登录。</small>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn primary" id="moments-save-settings" type="submit" disabled>保存设置</button>
+              <button class="btn" id="moments-execute" type="button" disabled>立即执行</button>
+              <button class="btn" id="moments-open-records" type="button">查看朋友圈记录</button>
+              <span class="small" id="moments-settings-feedback" role="status"></span>
+            </div>
+            <small id="moments-ai-label">AI 结合群聊上下文分组，工作台用本机微信发布。</small>
+          </div>
+        </form>
+      </div>
+    </section>
     <section data-panel="knowledge" class="history-library" hidden>
       <div class="card knowledge-history">
         <div class="knowledge-history-info">
@@ -840,7 +910,7 @@ document.addEventListener("keydown", event => {
 },true);
 document.addEventListener("pointerdown",() => skipLink.removeAttribute("data-keyboard"),true);
 const privacy = new URLSearchParams(location.search).get("private") === "1";
-const pages = {setup:"首页", operations:"运行记录", reply:"回复设置", ai:"AI 配置", group:"建群设置", knowledge:"知识库"};
+const pages = {setup:"首页", operations:"运行记录", reply:"回复设置", ai:"AI 配置", group:"建群设置", moments:"朋友圈", knowledge:"知识库"};
 const sidebarOnDesktop = window.matchMedia("(min-width:48rem)");
 let currentView = "setup";
 const openViews = ["setup"];
@@ -861,6 +931,9 @@ let updateCheckId = 0;
 const automaticUpdateInterval = 120_000;
 const updateFocusCooldown = 15_000;
 let lastUpdateCheckAt = -Infinity;
+let momentsGroups = [], momentsSelection = new Map();
+let momentsGroupsLoaded = false;
+let momentsRecordsRunning = false;
 const styleChats = new Set();
 const maxStyleChats = 20;
 const systemStyleAccounts = new Set(["filehelper","weixin","fmessage","medianote","newsapp","brandsessionholder",
@@ -886,7 +959,13 @@ async function request(path, options) {
   const headers = new Headers(options?.headers);
   const accountKey = sessionStorage.getItem("wechat-workbench-account");
   if (accountKey) headers.set("X-WeChat-Account",accountKey);
-  const response = await fetch(path, {...options, headers});
+  let response;
+  try {
+    response = await fetch(path, {...options, headers});
+  } catch (error) {
+    if (error instanceof TypeError) throw new Error("无法连接本机工作台，请确认程序还在运行后刷新页面。");
+    throw error;
+  }
   const payload = await response.json();
   if (!response.ok) throw new Error(payload.error || "请求失败，请重试。");
   return payload;
@@ -989,6 +1068,7 @@ function show(view, focusTab = false) {
   renderWorkspaceTabs(focusTab);
   paintHistoryActivity();
   if (settingsReady) loadVisibleModelPicker();
+  if (view === "moments" && !momentsGroupsLoaded) void loadMomentsSettings();
   if (view === "knowledge") {
     refreshHistoryLearning();
     if (!historyCardsLoaded) loadHistoryCards();
@@ -1054,6 +1134,151 @@ $("install-update").addEventListener("click",() => {
     }
   });
 });
+function momentsGroupKey(group) {
+  return group.id || "name:" + group.name.toLocaleLowerCase();
+}
+function selectMomentsGroup(group) {
+  if (group.id) momentsSelection.delete("name:" + group.name.toLocaleLowerCase());
+  momentsSelection.set(momentsGroupKey(group),group);
+}
+function paintSelectedMomentsGroups() {
+  const items = [...momentsSelection.values()].map(group => {
+    const item = element("li","moments-selected-group");
+    const remove = action("×","btn sm",() => {
+      momentsSelection.delete(momentsGroupKey(group));
+      paintSelectedMomentsGroups();
+      paintMomentsGroups();
+      $("moments-group-name").focus();
+    });
+    remove.setAttribute("aria-label","删除来源群 " + group.name);
+    item.append(element("span","",group.name));
+    if (!group.id) item.append(element("small","","待匹配"));
+    item.append(remove);
+    return item;
+  });
+  $("moments-selected-groups").replaceChildren(...items);
+  note("moments-selected-count","已选择 " + items.length + " 个群");
+}
+function paintMomentsGroups() {
+  const query = $("moments-group-search").value.trim().toLocaleLowerCase();
+  const counts = new Map();
+  for (const group of momentsGroups) counts.set(group.name,(counts.get(group.name) || 0) + 1);
+  const visible = momentsGroups.filter(group => group.name.toLocaleLowerCase().includes(query));
+  $("moments-group-list").replaceChildren(...visible.map(group => {
+    const label = element("label","choice");
+    const box = element("input");
+    box.type = "checkbox";
+    box.checked = momentsSelection.has(group.id);
+    box.addEventListener("change",() => {
+      if (box.checked) selectMomentsGroup(group);
+      else momentsSelection.delete(group.id);
+      paintSelectedMomentsGroups();
+    });
+    const title = counts.get(group.name) > 1 ? group.name + "（" + group.id.replace(/@chatroom$/,"").slice(-8) + "）" : group.name;
+    label.append(box,element("span","",title));
+    return label;
+  }));
+}
+function paintMomentsSettings(data) {
+  momentsSelection = new Map(data.groups.map(group => [momentsGroupKey(group),group]));
+  $("moments-daily-limit").value = data.dailyLimit;
+  $("moments-start-date").value = data.startDate;
+  $("moments-visibility").value = data.visibility;
+  $("moments-schedule-enabled").checked = data.scheduleEnabled;
+  $("moments-schedule-time").disabled = !data.scheduleEnabled;
+  $("moments-schedule-time").value = data.scheduleTime;
+  $("moments-save-settings").disabled = !data.editable;
+  $("moments-execute").disabled = !data.available || !data.groups.length || !data.visibility;
+  paintSelectedMomentsGroups();
+  paintMomentsGroups();
+}
+async function loadMomentsSettings() {
+  try {
+    const data = await request("/api/moments-settings");
+    momentsGroupsLoaded = true;
+    paintMomentsSettings(data);
+    note("moments-settings-feedback",data.editable ? "" : "识别微信账号后可保存设置。");
+  } catch(error) { note("moments-settings-feedback",error.message,true); }
+}
+function readMomentsGroupMatches(name) {
+  return momentsGroups.filter(group => group.name.trim().toLocaleLowerCase() === name.toLocaleLowerCase());
+}
+function addMomentsGroup() {
+  const input = $("moments-group-name");
+  const name = input.value.trim();
+  if (!name) { input.focus(); return; }
+  const matches = readMomentsGroupMatches(name);
+  const already = [...momentsSelection.values()].some(group => group.name.toLocaleLowerCase() === name.toLocaleLowerCase());
+  if (!already) selectMomentsGroup(matches.length === 1 ? matches[0] : {id:null,name});
+  input.value = "";
+  paintSelectedMomentsGroups();
+  paintMomentsGroups();
+  input.focus();
+}
+$("moments-add-group").addEventListener("click",addMomentsGroup);
+$("moments-group-name").addEventListener("keydown",event => {
+  if (event.key === "Enter" && !event.isComposing) {
+    event.preventDefault();
+    addMomentsGroup();
+  }
+});
+$("moments-group-search").addEventListener("input",paintMomentsGroups);
+$("moments-load-groups").addEventListener("click",() => {
+  void pending($("moments-load-groups"),"正在读取…",async () => {
+    try {
+      momentsGroups = await request("/api/moments-groups");
+      $("moments-save-settings").disabled = false;
+      $("moments-group-search").value = "";
+      $("moments-group-picker").hidden = !momentsGroups.length;
+      for (const group of [...momentsSelection.values()]) {
+        if (group.id) continue;
+        const matches = readMomentsGroupMatches(group.name);
+        if (matches.length === 1) selectMomentsGroup(matches[0]);
+      }
+      paintSelectedMomentsGroups();
+      paintMomentsGroups();
+      note("moments-settings-feedback",momentsGroups.length ? "可以勾选多个群。" : "当前账号没有可读取的群。");
+    } catch(error) { note("moments-settings-feedback",error.message,true); }
+  });
+});
+$("moments-schedule-enabled").addEventListener("change",event => {
+  $("moments-schedule-time").disabled = !event.target.checked;
+});
+$("moments-settings-form").addEventListener("submit",event => {
+  event.preventDefault();
+  void pending($("moments-save-settings"),"正在保存…",async () => {
+    try {
+      const groups = [...momentsSelection.values()];
+      const data = await jsonRequest("/api/moments-settings","PUT",{
+        dailyLimit:Number($("moments-daily-limit").value),
+        groupIds:groups.filter(group => group.id).map(group => group.id),
+        groupNames:groups.filter(group => !group.id).map(group => group.name),
+        visibility:$("moments-visibility").value,
+        startDate:$("moments-start-date").value,
+        scheduleEnabled:$("moments-schedule-enabled").checked,
+        scheduleTime:$("moments-schedule-time").value
+      });
+      paintMomentsSettings(data);
+      note("moments-settings-feedback","已保存 " + data.groups.length + " 个群，每天最多 " + data.dailyLimit + " 条。");
+    } catch(error) { note("moments-settings-feedback",error.message,true); }
+  });
+});
+function openMomentsRecords() {
+  show("operations");
+  if (recordKind === "moments") void loadOperationRecords();
+  else document.querySelector('[data-record-kind="moments"]').click();
+}
+$("moments-open-records").addEventListener("click",openMomentsRecords);
+$("moments-execute").addEventListener("click",() => {
+  void pending($("moments-execute"),"正在启动…",async () => {
+    try {
+      await jsonRequest("/api/moments-run","POST",{});
+      note("moments-settings-feedback","已启动。");
+      openMomentsRecords();
+    } catch(error) { note("moments-settings-feedback",error.message,true); }
+  });
+});
+
 function showUpdateProgress(message, isError = false) {
   note("update-progress",message,isError);
   $("update-progress").hidden = !message;
@@ -1701,6 +1926,37 @@ function renderOperation(item, kind) {
   const date = element("time","small",new Intl.DateTimeFormat("zh-CN",{dateStyle:"medium",timeStyle:"short"})
     .format(new Date(item.completedAt)));
   date.dateTime = item.completedAt;
+  if (kind === "moments") {
+    const statuses = {running:"执行中",awaiting_publish:"仅完成分组",waiting:"待补齐",empty:"无新素材",
+      published:"已发布",unconfirmed:"等待微信回执",blocked:"暂未提交",material_missing:"原素材不可用",
+      daily_limit:"达到今日上限",stopped:"已停止",failed:"执行失败",interrupted:"执行中断"};
+    const trigger = item.trigger === "scheduled" ? "定时执行" : "立即执行";
+    heading.append(element("strong","",trigger + " · " + (statuses[item.state] || item.state)),date);
+    record.append(heading);
+    if (item.message) record.append(element("p","operation-text",item.message));
+    const visibility = {public:"公开",private:"仅自己可见"}[item.visibility];
+    const counts = [
+      item.model, visibility,
+      Number.isInteger(item.published) ? "已发布 " + item.published + " 条" : "",
+      Number.isInteger(item.candidates) ? "候选 " + item.candidates + " 条" : "",
+      item.dailyLimit ? "每天最多 " + item.dailyLimit + " 条" : ""
+    ].filter(Boolean);
+    if (counts.length) record.append(element("p","small",counts.join(" · ")));
+    for (const group of item.groups || []) {
+      const name = privacy ? "群名已隐藏" : group.name;
+      const summary = "读取 " + group.scanned + " 条，分出 " + group.candidates + " 条候选。";
+      const duplicates = group.duplicates ? " 已跳过重复内容 " + group.duplicates + " 条。" : "";
+      const detail = group.error || summary + duplicates + (group.message ? " " + group.message : "");
+      record.append(element("p","small",name + " · " + detail));
+      for (const post of group.publications || []) {
+        const media = [post.photos ? post.photos + " 张图片" : "",post.videos ? post.videos + " 个视频" : ""]
+          .filter(Boolean).join("、");
+        const caption = post.caption ? " · " + (privacy ? "文案已隐藏" : post.caption) : "";
+        record.append(element("p","operation-text","已发布 · " + media + caption));
+      }
+    }
+    return record;
+  }
   const name = kind === "reply" ? item.recipient : item.groupName;
   heading.append(element("strong","",privacy ? (kind === "reply" ? "接收方已隐藏" : "群名已隐藏") : name),date);
   const copy = kind === "reply"
@@ -1709,8 +1965,12 @@ function renderOperation(item, kind) {
       item.members.length ? "成员 · " + item.members.join("、") : "未收到成员明细");
   record.append(heading,element("p","operation-text",copy));
   if (kind === "group" && item.welcomeStatus) {
-    const status = item.welcomeStatus === "completed" ? "群内欢迎语已发送" :
-      item.welcomeStatus === "welcomeFailed" ? "群内欢迎语未确认" : "群内欢迎语待确认";
+    const status = {
+      completed: "群内欢迎语已发送",
+      welcomed: "群内欢迎语已发送，正在改群名",
+      welcomeFailed: "群内欢迎语未确认",
+      renameFailed: "群内欢迎语已发送，群名修改未确认"
+    }[item.welcomeStatus] || "群内欢迎语待确认";
     record.append(element("p","small",status));
   }
   if (kind === "reply" && item.imageStatus) {
@@ -1729,6 +1989,7 @@ async function loadOperationRecords(append = false, quiet = false) {
     const query = "?kind=" + kind + (append ? "&before=" + nextRecord : "");
     const result = await request("/api/operation-records" + query);
     if (ticket !== recordTicket) return;
+    if (kind === "moments" && !append) momentsRecordsRunning = result.items.some(item => item.state === "running");
     const nodes = result.items.map(item => renderOperation(item,kind));
     if (append) {
       $("operation-list").append(...nodes);
@@ -1740,9 +2001,14 @@ async function loadOperationRecords(append = false, quiet = false) {
     $("more-records").hidden = !nextRecord;
     const total = $("operation-list").childElementCount;
     $("record-empty").hidden = total > 0;
-    note("record-count",total ? "显示 " + total + " 条成功记录" : (kind === "reply" ? "自动回复" : "建群"));
-    note("record-empty-title",kind === "reply" ? "暂无自动回复记录" : "暂无建群记录");
-    note("record-empty-text",kind === "reply" ? "助手成功发出的自动回复会显示在这里。" : "助手成功创建的群和成员名单会显示在这里。");
+    const labels = {
+      reply:["自动回复","助手成功发出的自动回复会显示在这里。"],
+      group:["建群","助手成功创建的群和成员名单会显示在这里。"],
+      moments:["朋友圈","立即执行和定时执行的结果会显示在这里。"]
+    };
+    note("record-count",total ? "显示 " + total + " 条" + (kind === "moments" ? "运行记录" : "成功记录") : labels[kind][0]);
+    note("record-empty-title","暂无" + labels[kind][0] + "记录");
+    note("record-empty-text",labels[kind][1]);
   } catch(error) {
     if (ticket === recordTicket) note("record-count",error.message || "暂时无法读取运行记录。",true);
   } finally {
@@ -2054,6 +2320,7 @@ async function loadSettings() {
     $("instruction").value = data.reply.instruction;
     $("model-url").value = data.reply.baseUrl;
     $("model-name").value = data.reply.model;
+    if (data.reply.model) note("moments-ai-label","使用 " + data.reply.model + " 分析群消息，由本机微信自动发布。");
     modelPickers.ai.reset();
     if (!settingsReady) $("style-model").checked = Boolean(data.reply.baseUrl && data.reply.model);
     loadSetupFields(data.reply);
@@ -2826,6 +3093,10 @@ setInterval(() => {
     loadOperationRecords(false,true);
   }
 },15000);
+setInterval(() => {
+  if (currentView === "operations" && recordKind === "moments" && momentsRecordsRunning
+      && !recordLoading && !readingOlderRecords && !document.hidden) loadOperationRecords(false,true);
+},2500);
 setInterval(loadStatus,45000);
 setInterval(() => {
   if (!document.hidden && (setupAccount?.connectionChecking

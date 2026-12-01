@@ -18,9 +18,10 @@ if (args is ["--background-worker", var backgroundPort] && int.TryParse(backgrou
 }
 try
 {
-    if (args is ["--open-wechat"])
+    if (args is ["--open-wechat"] or ["--open-wechat-safely"])
     {
-        Console.WriteLine("WECHAT_RESULT " + JsonSerializer.Serialize(new { opened = WeChatWindows.Open() }));
+        var (opened, state) = WeChatWindows.Open();
+        Console.WriteLine("WECHAT_RESULT " + JsonSerializer.Serialize(new { opened, state }));
         return 0;
     }
     if (args is ["--account"])
@@ -65,8 +66,21 @@ internal static class WeChatWindows
     private static bool IsClientName(string name) =>
         ClientNames.Contains(name, StringComparer.OrdinalIgnoreCase);
 
-    private static IEnumerable<Process> ClientProcesses() =>
-        ClientNames.SelectMany(name => Process.GetProcessesByName(name));
+    private static IEnumerable<Process> ClientProcesses()
+    {
+        using var current = Process.GetCurrentProcess();
+        var sessionId = current.SessionId;
+        foreach (var process in ClientNames.SelectMany(Process.GetProcessesByName))
+        {
+            bool sameSession;
+            try { sameSession = process.SessionId == sessionId; }
+            catch (InvalidOperationException) { sameSession = false; }
+            if (sameSession)
+                yield return process;
+            else
+                process.Dispose();
+        }
+    }
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -104,32 +118,42 @@ internal static class WeChatWindows
         catch (InvalidOperationException) { return false; }
     }
 
-    internal static bool Open()
+    internal static (bool Opened, string State) Open()
     {
-        using var automation = new UIA3Automation();
-        string? installed = null;
+        using var launchLock = new Mutex(false, @"Local\WeChatAssistant.OpenWeChat");
+        bool entered;
+        try { entered = launchLock.WaitOne(0); }
+        catch (AbandonedMutexException) { entered = true; }
+        if (!entered) return (false, "opening");
+        try { return OpenCore(); }
+        finally { launchLock.ReleaseMutex(); }
+    }
+
+    private static bool HasRunningClient()
+    {
+        var running = false;
         foreach (var process in ClientProcesses())
         {
             using (process)
-            {
-                if (process.MainWindowHandle != IntPtr.Zero)
-                {
-                    try
-                    {
-                        Focus(automation.FromHandle(process.MainWindowHandle).AsWindow());
-                        return true;
-                    }
-                    catch (Exception) { /* Launch the installed client if the window cannot be restored. */ }
-                }
-                try { installed ??= process.MainModule?.FileName; }
-                catch (System.ComponentModel.Win32Exception) { }
-                catch (InvalidOperationException) { }
-            }
+                running = true;
         }
+        return running;
+    }
+
+    private static (bool Opened, string State) RestoreRunningClient()
+    {
+        var signedIn = LoggedInProcesses();
+        if (signedIn.Length > 1) return (false, "multiple_accounts");
+        if (signedIn.Length == 1 && TryFocusLoggedIn(signedIn[0])) return (true, "restored");
+        return (false, "already_running");
+    }
+
+    private static (bool Opened, string State) OpenCore()
+    {
+        if (HasRunningClient()) return RestoreRunningClient();
 
         IEnumerable<string?> Locations()
         {
-            yield return installed;
             foreach (var registry in new[] { Registry.CurrentUser, Registry.LocalMachine })
             {
                 foreach (var name in ClientNames)
@@ -164,9 +188,10 @@ internal static class WeChatWindows
             .FirstOrDefault(item => Path.IsPathFullyQualified(item) &&
                 string.Equals(Path.GetExtension(item), ".exe", StringComparison.OrdinalIgnoreCase)
                 && IsClientName(Path.GetFileNameWithoutExtension(item)) && File.Exists(item));
-        if (path is null) return false;
+        if (HasRunningClient()) return RestoreRunningClient();
+        if (path is null) return (false, "not_installed");
         using var launched = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-        return launched is not null;
+        return launched is not null ? (true, "launched") : (false, "unavailable");
     }
 
     private static void Focus(Window window)
@@ -195,9 +220,9 @@ internal static class WeChatWindows
                 ShowWindowAsync(handle, restoreWindow);
             }
             SetForegroundWindow(handle);
-            if (IsForeground(processId)) return true;
+            if (GetForegroundWindow() == handle) return true;
             Focus(window);
-            return IsForeground(processId);
+            return GetForegroundWindow() == handle;
         }
         catch (Exception) { return false; }
     }

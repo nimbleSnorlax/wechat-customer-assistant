@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import sqlite3
+import struct
 import sys
 import re
 import unicodedata
@@ -11,8 +13,10 @@ from collections import Counter
 from contextlib import closing, contextmanager, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
+from shutil import copyfileobj
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+from xml.etree import ElementTree
 
 from wechat_cli.core.context import AppContext
 from wechat_cli.core.messages import (
@@ -246,6 +250,218 @@ def directory_contacts(connection, profile, owner):
             continue
         contacts.append((name, alias, nickname or "", username, extra))
     return contacts
+
+
+def moments_group_directory(config_path, profile):
+    with contact_directory(config_path, profile) as (connection, _):
+        rows = connection.execute(
+            "SELECT username, remark, nick_name FROM contact "
+            "WHERE delete_flag=0 AND username LIKE '%@chatroom' ORDER BY username"
+        )
+        groups = [{"id": username, "name": (remark or nickname or username).strip() or username}
+                  for username, remark, nickname in rows]
+    return {"groups": sorted(groups, key=lambda group: (group["name"].casefold(), group["id"]))}
+
+
+@contextmanager
+def moments_snapshot(app, key):
+    path = app.cache.get(key)
+    if not path:
+        yield None
+        return
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+        yield db
+
+
+def moments_group_messages(config_path, profile, group, after, since, limit):
+    app = AppContext(config_path)
+    try:
+        read_source_identity(app, profile)
+        context = resolve_chat_context(group, app.msg_db_keys, app.cache, app.decrypted_dir)
+        if not context or context["username"] != group or not context["is_group"] or not context["db_path"]:
+            return {"messages": []}
+        candidates = {}
+        kinds = {1: "text", 3: "image", 43: "video"}
+        for index, shard in enumerate(_iter_table_contexts(context)):
+            table = shard["table_name"]
+            if not _is_safe_msg_table_name(table):
+                raise ValueError("Invalid message table")
+            snapshot = Path(shard["db_path"]).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(snapshot, uri=True, timeout=3)) as connection:
+                senders = _load_name2id_maps(connection)
+                for position, timestamp, local_id, server_id, kind, sender, body, content_type in connection.execute(
+                    f"SELECT sort_seq, create_time, local_id, server_id, local_type & 4294967295, real_sender_id, "
+                    f"message_content, WCDB_CT_message_content FROM [{table}] "
+                    "WHERE sort_seq > ? AND create_time >= ? AND (local_type & 4294967295) IN (1, 3, 43) "
+                    "ORDER BY sort_seq LIMIT ?", (after, since, limit + 1)
+                ):
+                    content = readable_text(body, content_type)
+                    user = senders.get(sender, "")
+                    if user:
+                        content = content.removeprefix(user + ":\n")
+                    if kind == 1:
+                        reference, description, text = None, "", content
+                    else:
+                        identifiers = tuple(dict.fromkeys(re.findall(
+                            r'\b(?:md5|rawmd5|filemd5)="([0-9a-f]{32})"', content, re.I
+                        )))
+                        description = "群消息中的图片" if kind == 3 else "群消息中的视频"
+                        reference, text = [timestamp, local_id, server_id, identifiers], ""
+                    author = user or (index, sender)
+                    row = (timestamp, server_id, author, kinds[kind], text, description, reference)
+                    old = candidates.setdefault(position, row)
+                    if old != row and (not server_id or old[:2] != row[:2]):
+                        raise ContactDirectoryError("群消息位置无法区分，已暂停读取这个群以避免漏发。")
+        aliases = {}
+        messages = []
+        for position, (stamp, _, author, kind, text, description, reference) in sorted(candidates.items())[:limit]:
+            label = aliases.setdefault(author, f"成员 {len(aliases) + 1}")
+            messages.append({"id": position, "sender": label, "time": datetime.fromtimestamp(stamp).isoformat(),
+                             "kind": kind, "text": text, "modelText": mask_history_text(text)[:1200],
+                             "description": description, "reference": reference})
+        return {"messages": messages}
+    finally:
+        app.cache.cleanup()
+
+
+def moment_media_suffix(data):
+    if data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"IEND\xaeB`\x82"):
+        return ".png"
+    if data.startswith(b"BM") and len(data) > 14 and int.from_bytes(data[2:6], "little") == len(data):
+        return ".bmp"
+    return ""
+
+
+def decode_moment_photo(data, config):
+    if moment_media_suffix(data):
+        return data
+    if data[:6] == b"\x07\x08V2\x08\x07":
+        # WeChat V2 containers use an account-specific image key, separate from the DB key.
+        from Crypto.Cipher import AES
+        from Crypto.Util.Padding import unpad
+        key = config.get("image_aes_key", "")
+        xor = config.get("image_xor_key")
+        if not isinstance(key, str) or not key.isascii() or len(key) != 16 or type(xor) is not int or not 0 <= xor <= 255:
+            return b""
+        if len(data) < 31:
+            return b""
+        plain_size, xor_size = struct.unpack_from("<II", data, 6)
+        end = len(data) - xor_size
+        cipher = AES.new(key.encode(), AES.MODE_ECB)
+        for size in dict.fromkeys((plain_size // 16 * 16 + 16, plain_size)):
+            if not size or size % 16 or 15 + size > end:
+                continue
+            head = cipher.decrypt(data[15:15 + size])
+            for candidate in (head[:plain_size], head):
+                try:
+                    candidate = unpad(candidate, 16) if len(candidate) == size else candidate
+                except ValueError:
+                    pass
+                photo = candidate + data[15 + size:end] + bytes(value ^ xor for value in data[end:])
+                if moment_media_suffix(photo):
+                    return photo
+        return b""
+    if data:
+        # Older clients XOR the entire image with a single byte.
+        for first in (0xFF, 0x89, 0x42):
+            key = data[0] ^ first
+            if bytes(value ^ key for value in data[:8]).startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"BM")):
+                photo = bytes(value ^ key for value in data)
+                if moment_media_suffix(photo):
+                    return photo
+    return b""
+
+
+def moments_media_path(root, group, kind, reference, resources):
+    stamp, local_id, server_id, identifiers = reference
+    month = datetime.fromtimestamp(stamp).strftime("%Y-%m")
+    group_cache = root / "msg" / "attach" / hashlib.md5(group.encode()).hexdigest() / month
+    hashes = list(identifiers)
+    if resources is not None:
+        for (packed,) in resources.execute(
+            "SELECT packed_info FROM MessageResourceInfo r JOIN ChatName2Id c ON c.rowid=r.chat_id "
+            "WHERE c.user_name=? AND r.message_create_time=? AND r.message_local_id=? AND r.message_svr_id=?",
+            (group, stamp, local_id, server_id),
+        ):
+            if isinstance(packed, str):
+                packed = packed.encode()
+            hashes.extend(x.decode() for x in re.findall(rb"[a-f0-9]{32}", packed or b"", re.I))
+    hashes = [item.lower() for item in dict.fromkeys(hashes) if re.fullmatch(r"[0-9a-f]{32}", item, re.I)]
+    if kind == "image":
+        paths = (group_cache / "Img" / (item + suffix) for suffix in ("_h.dat", ".dat", ".jpg", ".png") for item in hashes)
+    else:
+        paths = (folder / (item + ".mp4")
+                 for folder in (group_cache / "Video", root / "msg" / "video" / month) for item in hashes)
+    return next((path for path in paths if path.is_file() and path.resolve().is_relative_to(root)), None)
+
+
+def moments_materials(config_path, profile, group, items, output):
+    app = AppContext(config_path)
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    folder = Path(output)
+    try:
+        source = read_source_identity(app, profile)
+        root = Path(source["dbDir"]).parent
+        files = [None] * len(items)
+        missing = ""
+        with moments_snapshot(app, "message/message_resource.db") as resources:
+            for index, row in enumerate(items):
+                kind = row["kind"]
+                path = moments_media_path(root, group, kind, row["reference"], resources)
+                if not path:
+                    missing = "群消息的部分原图或视频尚未同步到这台电脑。"
+                    continue
+                if kind == "video":
+                    with path.open("rb") as video:
+                        if video.read(12)[4:8] != b"ftyp":
+                            missing = "视频尚未同步完整，等待原视频。"
+                            continue
+                    asset = folder / f"{index:02d}.mp4"
+                    with path.open("rb") as video, asset.open("wb") as target:
+                        copyfileobj(video, target)
+                else:
+                    data = decode_moment_photo(path.read_bytes(), config)
+                    suffix = moment_media_suffix(data)
+                    if not suffix:
+                        missing = "本机暂时读取不到群里对应的原图，已保留这组素材。"
+                        continue
+                    asset = folder / f"{index:02d}{suffix}"
+                    asset.write_bytes(data)
+                files[index] = str(asset)
+        return {"files": files, "missing": missing}
+    finally:
+        app.cache.cleanup()
+
+
+def moments_receipt(config_path, profile, caption, files, since, visibility):
+    caption = caption.replace("\r\n", "\n").replace("\r", "\n")
+    app = AppContext(config_path)
+    try:
+        read_source_identity(app, profile)
+        with moments_snapshot(app, "sns/sns.db") as db:
+            if db is None:
+                return {"available": False, "receipt": ""}
+            rows = db.execute(
+                "SELECT tid, content FROM SnsPendingDraftDeletionTable "
+                "WHERE status=3 AND tid!=0 AND create_time>=? ORDER BY create_time DESC", (since,)
+            )
+            expected = sorted(os.path.normcase(os.path.normpath(path)) for path in files)
+            for tid, xml in rows:
+                try:
+                    post = ElementTree.fromstring(xml)
+                except (ElementTree.ParseError, TypeError):
+                    continue
+                media = post.findall("./upload_media_list/upload_media")
+                paths = sorted(os.path.normcase(os.path.normpath(item.findtext("local_src_url", ""))) for item in media)
+                if (paths == expected and post.findtext("content_desc", "") == caption
+                        and post.findtext("privacyType", "0") == ("2" if visibility == "private" else "0")
+                        and all(item.findtext("is_finished") == "true" for item in media)):
+                    return {"available": True, "receipt": str(tid)}
+    finally:
+        app.cache.cleanup()
+    return {"available": True, "receipt": ""}
 
 
 def unique_contact_aliases(contacts):
@@ -547,6 +763,17 @@ if __name__ == "__main__":
             result = history_page(sys.argv[1], selection)
         elif selection.get("mode") == "tags":
             result = read_contact_tag_catalog(sys.argv[1], selection["owner"])
+        elif selection.get("mode") == "moments-groups":
+            result = moments_group_directory(sys.argv[1], selection["owner"])
+        elif selection.get("mode") == "moments-messages":
+            result = moments_group_messages(sys.argv[1], selection["owner"], selection["group"],
+                                            selection["after"], selection["since"], selection["limit"])
+        elif selection.get("mode") == "moments-materials":
+            result = moments_materials(sys.argv[1], selection["owner"], selection["group"],
+                                       selection["items"], selection["output"])
+        elif selection.get("mode") == "moments-receipt":
+            result = moments_receipt(sys.argv[1], selection["owner"], selection["caption"], selection["files"],
+                                     selection["since"], selection["visibility"])
         elif selection.get("mode") == "contacts":
             result = search_contact_directory(sys.argv[1], selection["owner"], selection["query"],
                                               exact=selection.get("exact") is True)

@@ -3,6 +3,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Definitions;
+using FlaUI.Core.Input;
 using WeAutoCommon.Enums;
 using WeAutoCommon.Models;
 using WeChatAuto.Components;
@@ -33,6 +36,7 @@ internal static class GroupWorker
     private sealed record HoldDecision(string? Text);
     private sealed record Plan(string Id, string GroupName, string Welcome, string AdviserId);
     private sealed record Decision(Plan? Plan);
+    internal sealed record GroupProgress(string State, string[]? Members = null, string? GroupName = null);
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
     private const int ContextMessages = 4;
     private static readonly TimeSpan LookupNoticeDelay = TimeSpan.FromSeconds(6);
@@ -606,62 +610,216 @@ internal static class GroupWorker
             await Result(api, plan, "cancelled");
             return true;
         }
+        await CreateGroupAndWelcome(client, target.Name, adviser.Name, plan.GroupName, plan.Welcome,
+            async () =>
+            {
+                await VerifyContact(client, adviser);
+                await VerifyContact(client, target);
+                return !config.BackgroundReceive || await IsLatestIncoming(client, target, incoming);
+            },
+            () => stopping.IsCancellationRequested ? Task.FromResult(false) : StillCurrent(api, config.Revision),
+            step => Result(api, plan, step.State, step.Members, step.GroupName));
+        return true;
+    }
+
+    internal static async Task CreateGroupAndWelcome(WeChatClient client, string customer, string adviser,
+        string requestedName, string welcome, Func<Task<bool>> prepareContacts, Func<Task<bool>> mayContinue,
+        Func<GroupProgress, Task> report)
+    {
         await client.PauseMessageListener();
         var actionStarted = false;
         var created = false;
+        var welcomeSent = false;
         try
         {
-            await VerifyContact(client, adviser);
-            await VerifyContact(client, target);
-            if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision))
+            if (!await prepareContacts() || !await mayContinue())
             {
-                await Result(api, plan, "cancelled");
-                return true;
+                await report(new("cancelled"));
+                return;
             }
-            if (!await client.SearchFriend(target.Name) || await client.GetOnlyTitle() != target.Name)
+            var active = await client.GetTitle();
+            if (active.Title != customer || active.HeaderType is not (ChatType.好友 or ChatType.企业微信))
                 throw new InvalidOperationException("The active conversation could not be verified.");
-            if ((config.BackgroundReceive && !await IsLatestIncoming(client, target, incoming))
-                || stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision))
-            {
-                await Result(api, plan, "cancelled");
-                return true;
-            }
+
             SupperMouseKey.CheckDesktopInput();
             actionStarted = true;
-            var create = await client.CreateOwnerChatGroup("", "", [adviser.Name]);
+            var create = await client.CreateOwnerChatGroup("", "", [adviser]);
             if (!create.Success) throw new InvalidOperationException("Group creation not confirmed.");
             var group = await client.GetTitle();
             if (group.HeaderType != ChatType.群聊 || string.IsNullOrWhiteSpace(group.Title))
                 throw new InvalidOperationException("The newly created group could not be identified.");
-            var actual = await client.GetChatGroupMemberList("");
-            var verified = VerifyThreeMembers(actual, target.Name, adviser.Name, client.NickName);
+
+            // The SDK selects one exact adviser from the verified customer's chat.
+            // WeChat's default title identifies both other members of a newly created three-person group.
+            var owner = client.NickName;
+            var expectedTitle = new[] { $"{customer}、{adviser}", $"{adviser}、{customer}" };
+            var verified = group.ChatNumber == 3 && expectedTitle.Contains(group.Title, StringComparer.Ordinal)
+                ? VerifyThreeMembers([owner, customer, adviser], customer, adviser, owner)
+                : VerifyThreeMembers(await client.GetChatGroupMemberList(""), customer, adviser, owner);
             if (verified is null || await client.GetOnlyTitle() != group.Title)
                 throw new InvalidOperationException("The exact three-person membership could not be verified.");
 
-            var rename = await client.RenameActiveGroup(group.Title, plan.GroupName);
-            if (!rename.Success || await client.GetOnlyTitle() != rename.Value)
-                throw new InvalidOperationException("The group's current name could not be verified.");
-            await Result(api, plan, "created", verified, rename.Value);
+            await report(new("created", verified, group.Title));
             created = true;
 
-            if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision)
-                || !await client.SendToActiveGroup(rename.Value, plan.Welcome))
+            if (!await mayContinue() || HasVisibleGroupText(client, welcome)
+                || !await client.SendToActiveGroup(group.Title, welcome))
                 throw new InvalidOperationException("The group's welcome could not be safely delivered.");
-            var recent = await ReadLatest(client, rename.Value);
-            var sent = recent.Any(message => message.Who == "我" && message.Message == plan.Welcome);
-            await Result(api, plan, sent ? "completed" : "welcomeFailed");
-            if (!sent) throw new InvalidOperationException("Welcome message delivery could not be confirmed.");
-            return true;
+
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            do
+            {
+                if (await client.GetOnlyTitle() != group.Title) break;
+                if (HasVisibleGroupText(client, welcome))
+                {
+                    welcomeSent = true;
+                    break;
+                }
+                await Task.Delay(200);
+            }
+            while (DateTime.UtcNow < deadline);
+
+            if (!welcomeSent)
+                throw new InvalidOperationException("Welcome message delivery could not be confirmed.");
+            await report(new("welcomed"));
+
+            if (!await mayContinue())
+                throw new InvalidOperationException("Group settings changed before renaming.");
+            if (!await RenameVerifiedGroup(client, group.Title, requestedName, customer, adviser))
+                throw new InvalidOperationException("The requested group name could not be verified.");
+            await report(new("completed", GroupName: requestedName));
         }
         catch
         {
-            await Result(api, plan, created ? "welcomeFailed" : actionStarted ? "uncertain" : "cancelled");
+            await report(new(welcomeSent ? "renameFailed" : created ? "welcomeFailed" : actionStarted ? "uncertain" : "cancelled"));
             throw;
         }
         finally
         {
             await client.ResumeMessageListener();
         }
+    }
+
+    internal static async Task<bool> RenameVerifiedGroup(WeChatClient client, string currentName, string requestedName,
+        string customer, string adviser)
+    {
+        var active = await client.GetTitle();
+        if (active.HeaderType != ChatType.群聊 || active.Title != currentName || active.ChatNumber != 3)
+            return false;
+
+        // Some WeChat 4.x builds paint the group settings inside the member grid. The name field
+        // is exposed to UI Automation only while it has focus.
+        var window = client.MainWindow;
+        var drawer = window.FindFirstDescendant(condition => condition.ByClassName("mmui::ChatRoomMemberInfoView"));
+        if (drawer?.Properties.IsOffscreen.ValueOrDefault != false)
+        {
+            var info = window.FindFirstDescendant(condition => condition.ByControlType(ControlType.Button).And(
+                condition.ByAutomationId("content_view.top_content_view.title_h_view.right_v_view.right_content_h_view.right_content_v_view.right_ui_.more_button")));
+            if (info?.IsEnabled != true) return false;
+            SupperMouseKey.CheckDesktopInput();
+            info.Click();
+            for (var attempt = 0; attempt < 12; attempt++)
+            {
+                await Task.Delay(150);
+                drawer = window.FindFirstDescendant(condition => condition.ByClassName("mmui::ChatRoomMemberInfoView"));
+                if (drawer?.Properties.IsOffscreen.ValueOrDefault == false) break;
+            }
+        }
+
+        var grid = drawer?.FindFirstDescendant(condition => condition.ByControlType(ControlType.List).And(
+            condition.ByAutomationId("chat_member_list")).And(condition.ByClassName("QFReuseGridWidget")));
+        if (grid is null)
+        {
+            if (await client.GetOnlyTitle() != currentName) return false;
+            var fallback = await client.RenameActiveGroup(currentName, requestedName);
+            return fallback.Success && fallback.Value == requestedName && await client.GetOnlyTitle() == requestedName;
+        }
+        var members = grid.FindAllChildren(condition => condition.ByControlType(ControlType.ListItem))
+            .Select(member => member.Name).Where(name => !string.IsNullOrEmpty(name)).ToArray();
+        if (VerifyThreeMembers(members, customer, adviser, client.NickName) is null
+            || await client.GetOnlyTitle() != currentName)
+        {
+            TraceWorker("Group rename: member verification did not match the created group.");
+            return false;
+        }
+
+        // In the three-person layout, the name row follows two rows of avatars and controls.
+        // Scale its position by the drawer width, and require the line editor at that position before typing.
+        var bounds = grid.BoundingRectangle;
+        var point = new System.Drawing.Point(bounds.Left + (int)(bounds.Width * 0.32),
+            bounds.Top + (int)(bounds.Width * 0.798));
+        if (!bounds.Contains(point)) return false;
+        var field = FocusedGroupNameField(window, bounds, point);
+        if (field is null)
+        {
+            SupperMouseKey.CheckDesktopInput();
+            Mouse.Position = point;
+            await Task.Delay(200);
+            SupperMouseKey.CheckDesktopInput();
+            SupperMouseKey.LeftClick();
+            await Task.Delay(200);
+            field = FocusedGroupNameField(window, bounds, point);
+        }
+        if (field is null || await client.GetOnlyTitle() != currentName)
+        {
+            TraceWorker("Group rename: the expected name field did not receive focus.");
+            return false;
+        }
+
+        SupperMouseKey.CheckDesktopInput();
+        field.Text = requestedName;
+        if (field.Text != requestedName)
+        {
+            TraceWorker("Group rename: WeChat did not accept the name in the editor.");
+            return false;
+        }
+        SupperMouseKey.CheckDesktopInput();
+        SupperMouseKey.Enter();
+
+        for (var attempt = 0; attempt < 20; attempt++)
+        {
+            if (await client.GetOnlyTitle() == requestedName) return true;
+            var prompt = window.FindFirstDescendant(condition => condition.ByControlType(ControlType.Window)
+                .And(condition.ByClassName("mmui::XDialog")))?.FindFirstDescendant(condition =>
+                condition.ByControlType(ControlType.Text).And(condition.ByName("修改群聊名称？")
+                    .Or(condition.ByName("修改群聊名稱？")).Or(condition.ByName("Change Group Name?"))));
+            if (prompt is not null)
+            {
+                var dialog = window.Automation.TreeWalkerFactory.GetControlViewWalker().GetParent(prompt);
+                var confirm = dialog?.FindFirstDescendant(condition => condition.ByControlType(ControlType.Button)
+                    .And(condition.ByName("修改").Or(condition.ByName("Change")).Or(condition.ByName("Confirm"))));
+                if (confirm?.IsEnabled != true) return false;
+                SupperMouseKey.CheckDesktopInput();
+                confirm.Click();
+                break;
+            }
+            await Task.Delay(150);
+        }
+        for (var attempt = 0; attempt < 20; attempt++)
+        {
+            if (await client.GetOnlyTitle() == requestedName) return true;
+            await Task.Delay(150);
+        }
+        return false;
+    }
+
+    private static TextBox? FocusedGroupNameField(Window window, System.Drawing.Rectangle bounds, System.Drawing.Point point)
+    {
+        var element = window.Automation.FocusedElement();
+        if (element?.ControlType != ControlType.Edit || element.ClassName != "mmui::XLineEdit"
+            || element.Properties.ProcessId.ValueOrDefault != window.Properties.ProcessId.Value
+            || !element.IsEnabled || !bounds.Contains(element.BoundingRectangle) || !element.BoundingRectangle.Contains(point))
+            return null;
+        return element.AsTextBox();
+    }
+
+    internal static bool HasVisibleGroupText(WeChatClient client, string text)
+    {
+        var messages = client.MainWindow.FindFirstDescendant(condition =>
+            condition.ByControlType(ControlType.List).And(condition.ByAutomationId("chat_message_list")));
+        var items = messages?.FindAllChildren(condition => condition.ByControlType(ControlType.ListItem));
+        return items?.Any(item => item.Name == text || item.FindFirstDescendant(condition =>
+            condition.ByControlType(ControlType.Text).And(condition.ByName(text))) is not null) == true;
     }
 }
 

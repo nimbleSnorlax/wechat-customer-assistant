@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parent.parent
 HERE = Path(__file__).resolve().parent
 APP_ICON = HERE / "WeChatAssistant.ico"
 sys.path.insert(0, str(ROOT))
-from release_update import BRIDGE_MARKER, BRIDGE_VERSION, FILES, REPOSITORY_PATTERN, installed_version, packaged_reader, version
+from release_update import (
+    BRIDGE_MARKER, BRIDGE_VERSION, FILES, REPOSITORY_PATTERN, installed_version, packaged_reader, packaged_server, version,
+)
 
 PYTHON_PACKAGE = "python-3.13.17-embed-amd64.zip"
 PYTHON_URL = "https://www.python.org/ftp/python/3.13.17/" + PYTHON_PACKAGE
@@ -132,6 +134,8 @@ def build(repository, output, release_version=None, reader_source=None):
                     archive.writestr(name, app_version + "\n")
                 elif name == "style_history.py":
                     archive.writestr(name, packaged_reader(ROOT, reader_source))
+                elif name == "server.py":
+                    archive.writestr(name, packaged_server(ROOT))
                 else:
                     archive.write(ROOT / name, name)
             archive.writestr("update-source.json", json.dumps({"repository": repository} if repository else {}))

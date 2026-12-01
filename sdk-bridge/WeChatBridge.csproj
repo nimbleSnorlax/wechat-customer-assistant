@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\WeChatAuto.SDK\WeChatAuto4_X\WeChatAuto\WeChatAuto.csproj" />
+    <Compile Remove="MomentsPublisher.cs" />
   </ItemGroup>
 </Project>
