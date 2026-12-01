@@ -9,5 +9,6 @@
   <ItemGroup>
     <ProjectReference Include="..\WeChatAuto.SDK\WeChatAuto4_X\WeChatAuto\WeChatAuto.csproj" />
     <Compile Remove="MomentsPublisher.cs" />
+    <Compile Remove="PrepareMomentsVideo.cs" />
   </ItemGroup>
 </Project>

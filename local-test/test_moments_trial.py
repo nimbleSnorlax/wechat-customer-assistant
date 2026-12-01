@@ -264,6 +264,43 @@ class MomentsLedgerTests(unittest.TestCase):
 
 
 class MomentsExecutionTests(unittest.TestCase):
+    def test_video_is_read_from_cache_after_desktop_download(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name)
+        server.init_database(path)
+        account = {"directory": path}
+        group = {"id": "video@chatroom", "name": "短片"}
+        message = {"id": 1, "kind": "video", "sender": "成员 1", "time": "10:00", "text": "",
+                   "reference": [1, 2, 3, ["0" * 32]]}
+        material_reads = []
+
+        def read_fixture(_owner, mode, _failure, **options):
+            if mode == "moments-messages":
+                return {"messages": [] if options["after"] else [message]}
+            self.assertEqual(mode, "moments-materials")
+            material_reads.append(options["items"])
+            if len(material_reads) == 1:
+                return {"files": [None], "missing": "等待视频同步。"}
+            material = Path(options["output"]) / "00.mp4"
+            material.write_bytes(b"synced video")
+            return {"files": [str(material)]}
+
+        settings = {"dailyLimit": 1, "visibility": "private", "startDate": "2026-11-30"}
+        ledger = MomentsLedger(path / "workspace.sqlite3")
+        with (patch.object(server, "ACTIVE_ACCOUNT", account),
+              patch.object(server, "read_local_directory", side_effect=read_fixture),
+              patch.object(server, "export_moments_files", return_value=[None]) as export,
+              patch.object(server, "prepare_moments_video", side_effect=lambda file: file),
+              patch.object(server, "request_model", return_value=answer(action(1, [], [1]))),
+              patch.object(server, "publish_moments_post", return_value="sns-verified") as publish):
+            result = server.process_moments_group(group, "owner", {"model": "dp-f"}, settings, ledger)
+        self.assertEqual(material_reads, [[{"kind": "video", "reference": message["reference"]}]] * 2)
+        self.assertEqual(result["publications"], [{"caption": "", "photos": 0, "videos": 1, "visibility": "private"}])
+        self.assertEqual(ledger.position(group["id"]), 1)
+        export.assert_called_once()
+        publish.assert_called_once()
+
     def test_settings_named_groups_and_daily_run_share_the_operation_log(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

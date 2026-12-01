@@ -443,22 +443,43 @@ def moments_receipt(config_path, profile, caption, files, since, visibility):
         with moments_snapshot(app, "sns/sns.db") as db:
             if db is None:
                 return {"available": False, "receipt": ""}
+            expected = sorted(os.path.normcase(os.path.normpath(path)) for path in files)
+
+            def matching_media(post):
+                media = post.findall("./upload_media_list/upload_media")
+                paths = sorted(os.path.normcase(os.path.normpath(item.findtext("local_src_url", ""))) for item in media)
+                if (media and paths == expected and post.findtext("content_desc", "") == caption
+                        and post.findtext("privacyType", "0") == ("2" if visibility == "private" else "0")):
+                    return media
+                return []
+
             rows = db.execute(
                 "SELECT tid, content FROM SnsPendingDraftDeletionTable "
                 "WHERE status=3 AND tid!=0 AND create_time>=? ORDER BY create_time DESC", (since,)
             )
-            expected = sorted(os.path.normcase(os.path.normpath(path)) for path in files)
             for tid, xml in rows:
                 try:
                     post = ElementTree.fromstring(xml)
                 except (ElementTree.ParseError, TypeError):
                     continue
-                media = post.findall("./upload_media_list/upload_media")
-                paths = sorted(os.path.normcase(os.path.normpath(item.findtext("local_src_url", ""))) for item in media)
-                if (paths == expected and post.findtext("content_desc", "") == caption
-                        and post.findtext("privacyType", "0") == ("2" if visibility == "private" else "0")
-                        and all(item.findtext("is_finished") == "true" for item in media)):
+                media = matching_media(post)
+                if media and all(item.findtext("is_finished") == "true" for item in media):
                     return {"available": True, "receipt": str(tid)}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='SnsErrorMessage'").fetchone():
+                errors = db.execute("SELECT CAST(packed_info_data AS BLOB) FROM SnsErrorMessage "
+                                    "WHERE creat_time>=? AND COALESCE(tid,0)=0 ORDER BY creat_time DESC LIMIT 50", (since,))
+                for (packed,) in errors:
+                    data = packed or b""
+                    start = data.find(b"<publish_data>")
+                    end = data.find(b"</publish_data>", start + 1)
+                    if start < 0 or end < 0:
+                        continue
+                    try:
+                        post = ElementTree.fromstring(data[start:end + len(b"</publish_data>")])
+                    except ElementTree.ParseError:
+                        continue
+                    if matching_media(post):
+                        return {"available": True, "receipt": "", "failed": True}
     finally:
         app.cache.cleanup()
     return {"available": True, "receipt": ""}

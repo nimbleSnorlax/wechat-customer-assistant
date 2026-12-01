@@ -1,9 +1,11 @@
 using System.Text.RegularExpressions;
+using FlaUI.Core.Definitions;
 using Microsoft.Extensions.DependencyInjection;
 using WeAutoCommon.Enums;
 using WeAutoCommon.Models;
 using WeChatAuto.Components;
 using WeChatAuto.Services;
+using WeChatAuto.Utils;
 
 internal sealed class BridgeSession : IDisposable
 {
@@ -43,11 +45,36 @@ internal sealed class BridgeSession : IDisposable
 
     internal static async Task<FriendInfo?> FindContact(WeChatClient client, string name)
     {
+        await EnsureConversationList(client);
         if (!await client.SearchFriend(name)) return null;
         var header = await client.GetTitle();
         if (header.HeaderType is not (ChatType.好友 or ChatType.企业微信) || header.Title != name)
             return null;
         return await client.MessageMonitor.ReadCurrentFriendInfo(header);
+    }
+
+    internal static async Task EnsureConversationList(WeChatClient client)
+    {
+        var window = client.MainWindow;
+        bool Visible() => window.FindFirstDescendant(condition => condition.ByAutomationId("session_list"))
+            ?.Properties.IsOffscreen.ValueOrDefault == false;
+        if (Visible()) return;
+        var pid = window.Properties.ProcessId.Value;
+        if (!WeChatWindows.IsForeground(pid)) throw new InvalidOperationException("WeChat is not in the foreground.");
+        var navigation = window.FindFirstDescendant(condition => condition.ByAutomationId("MainView.main_tabbar"));
+        var chats = navigation?.FindFirstChild(condition => condition.ByControlType(ControlType.Button).And(
+            condition.ByName("微信").Or(condition.ByName("聊天")).Or(condition.ByName("Chats"))
+                .Or(condition.ByName("WeChat")).Or(condition.ByName("Weixin"))));
+        if (chats?.IsEnabled != true || chats.Properties.IsOffscreen.ValueOrDefault)
+            throw new InvalidOperationException("The conversation tab is unavailable.");
+        SupperMouseKey.CheckDesktopInput();
+        chats.Click();
+        for (var attempt = 0; attempt < 15; attempt++)
+        {
+            if (Visible()) return;
+            await Task.Delay(150);
+        }
+        throw new InvalidOperationException("WeChat did not return to its conversation list.");
     }
 
     private static bool ValidAlias(string value) => Regex.IsMatch(value ?? "", @"\A[A-Za-z0-9_-]{1,60}\z");

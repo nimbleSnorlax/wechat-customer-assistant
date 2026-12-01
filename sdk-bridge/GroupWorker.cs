@@ -326,12 +326,15 @@ internal static class GroupWorker
         if (config.GroupReady) await Post(api, "state", new { kind = "group", state });
     }
 
-    private static Task<List<SimpleMessageBubble>> ReadLatest(WeChatClient client, string who, int count = ContextMessages) =>
-        client.PullMessages(who, count, IsIncludeSystemMessage: false, options: new PullMessagesOptions
+    private static async Task<List<SimpleMessageBubble>> ReadLatest(WeChatClient client, string who, int count = ContextMessages)
+    {
+        await BridgeSession.EnsureConversationList(client);
+        return await client.PullMessages(who, count, IsIncludeSystemMessage: false, options: new PullMessagesOptions
         {
             FetchImage = false, FetchAttachment = false, FetchVideo = false, ReadWhilePaused = true,
             BottomRetryNumber = 2, usingMessageCacheFill = false,
         });
+    }
 
     private static string MessageFingerprint(string account, string contact, SimpleMessageBubble message)
     {

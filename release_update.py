@@ -19,7 +19,7 @@ from pathlib import Path
 EXIT_TO_UPDATE = 75
 FILES = ("server.py", "style_history.py", "index.html", "release_update.py", "app_version.txt")
 READER_WINDOWS_FILES = ("keys/__init__.py", "keys/common.py", "keys/scanner_windows.py")
-BRIDGE_VERSION = "0.1.51"
+BRIDGE_VERSION = "0.1.52"
 BRIDGE_FILES = ("WeChatBridge.dll", "WeChatAuto.dll", "WeAutoCommon.dll")
 BRIDGE_MARKER = "bridge-version.txt"
 VERSION_PATTERN = re.compile(r"v?((?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5}))")
@@ -313,7 +313,9 @@ def packaged_reader(root, reader_source=None):
 def packaged_server(root):
     server = (root / "server.py").read_text(encoding="utf-8")
     publisher = (root / "sdk-bridge" / "MomentsPublisher.cs").read_text(encoding="utf-8")
-    return server.replace('MOMENTS_DESKTOP_SOURCE = ""', f"MOMENTS_DESKTOP_SOURCE = {publisher!r}", 1)
+    video = (root / "sdk-bridge" / "PrepareMomentsVideo.cs").read_text(encoding="utf-8")
+    return (server.replace('MOMENTS_DESKTOP_SOURCE = ""', f"MOMENTS_DESKTOP_SOURCE = {publisher!r}", 1)
+            .replace('MOMENTS_VIDEO_SOURCE = ""', f"MOMENTS_VIDEO_SOURCE = {video!r}", 1))
 
 
 def build_package(root, value):

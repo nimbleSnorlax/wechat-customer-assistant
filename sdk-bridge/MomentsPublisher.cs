@@ -149,17 +149,36 @@ internal static class MomentsPublisher
             var filename = Find(dialog, AutomationElement.AutomationIdProperty, "1148");
             var open = Find(dialog, AutomationElement.AutomationIdProperty, "1");
             string selection = files.Count == 1 ? files[0] : string.Join(" ", files.Select(file => "\"" + file + "\""));
-            RequireForeground(fileWindow);
-            ((ValuePattern)filename.GetCurrentPattern(ValuePattern.Pattern)).SetValue(selection);
-            if (ReadValue(filename) != selection)
-                throw new InvalidOperationException();
-            Click(open);
+            WaitForForeground(fileWindow);
+            bool video = files.Count == 1 && Path.GetExtension(files[0]).Equals(".mp4", StringComparison.OrdinalIgnoreCase);
+            if (video)
+                SelectVideoFile(dialog, filename, files[0]);
+            else
+            {
+                ((ValuePattern)filename.GetCurrentPattern(ValuePattern.Pattern)).SetValue(selection);
+                if (ReadValue(filename) != selection)
+                    throw new InvalidOperationException();
+                Click(open);
+            }
 
             stage = "editor";
             AutomationElement editor = Wait(() => ClientWindow(IsEditor), 20);
             if (editor == null)
                 throw new InvalidOperationException("WeChat did not open the editor after accepting the material path.");
             editorWindow = Handle(editor);
+            if (video)
+            {
+                var limit = ClientWindow(item => item.Current.ClassName == "mmui::XDialog" &&
+                    Named(item, ControlType.Text, "不能分享长于30秒的视频") != null);
+                if (limit != null)
+                {
+                    stage = "video_too_long";
+                    RequireForeground(Handle(limit));
+                    PostMessage(Handle(limit), 0x0010, IntPtr.Zero, IntPtr.Zero);
+                    Thread.Sleep(200);
+                    throw new InvalidOperationException("WeChat rejected the duration of the selected video.");
+                }
+            }
             stage = "caption";
             AutomationElement edit = Wait(() => First(editor, ControlType.Edit), 5);
             if (edit == null || ReadValue(edit) != "")
@@ -204,6 +223,55 @@ internal static class MomentsPublisher
             Click(publish, true);
     }
 
+    private static void SelectVideoFile(AutomationElement dialog, AutomationElement filename, string file)
+    {
+        var input = filename.Current.ControlType == ControlType.Edit ? filename : First(filename, ControlType.Edit);
+        if (input == null) throw new InvalidOperationException("The native filename edit is unavailable.");
+        input.SetFocus();
+        Thread.Sleep(120);
+        if (!input.Current.HasKeyboardFocus) throw new InvalidOperationException("The native filename edit did not get focus.");
+        object pattern;
+        if (!input.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+            throw new InvalidOperationException("The native filename edit cannot be changed.");
+        ((ValuePattern)pattern).SetValue("");
+        var directory = Path.GetDirectoryName(file);
+        string folder = directory + Path.DirectorySeparatorChar;
+        TypeText(folder, fileWindow);
+        if (ReadValue(input) != folder) throw new InvalidOperationException("The video directory could not be confirmed.");
+        PressKey(0x0D, fileWindow);
+
+        string name = Path.GetFileName(file);
+        string stem = Path.GetFileNameWithoutExtension(name);
+        string folderName = Path.GetFileName(directory);
+        var item = Wait(() =>
+        {
+            var controls = dialog.FindAll(TreeScope.Descendants, Condition.TrueCondition).Cast<AutomationElement>()
+                .Where(element => !element.Current.IsOffscreen).ToArray();
+            if (!controls.Any(element => element.Current.ControlType != ControlType.Edit &&
+                element.Current.Name.IndexOf(folderName, StringComparison.OrdinalIgnoreCase) >= 0)) return null;
+            var matches = controls.Where(element => (element.Current.ControlType == ControlType.ListItem ||
+                element.Current.ControlType == ControlType.DataItem) &&
+                (element.Current.Name == name || element.Current.Name == stem)).Take(2).ToArray();
+            return matches.Length == 1 ? matches[0] : null;
+        }, 8);
+        if (item == null) throw new InvalidOperationException("WeChat did not list the verified video's file.");
+        WaitForForeground(fileWindow);
+        if (item.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern))
+            ((SelectionItemPattern)pattern).Select();
+        else
+            Click(item);
+        var current = AutomationElement.FromHandle(fileWindow);
+        string selected = ReadValue(Find(current, AutomationElement.AutomationIdProperty, "1148"));
+        if (selected != name && selected != stem) throw new InvalidOperationException("The selected video could not be confirmed.");
+        var open = Find(current, AutomationElement.AutomationIdProperty, "1");
+        if (open == null || !open.Current.IsEnabled) throw new InvalidOperationException("The file picker open button is unavailable.");
+        WaitForForeground(fileWindow);
+        if (open.TryGetCurrentPattern(InvokePattern.Pattern, out pattern))
+            ((InvokePattern)pattern).Invoke();
+        else
+            Click(open);
+    }
+
     private static AutomationElement OpenSourceChat(AutomationElement root, string name)
     {
         stage = "source_chat";
@@ -214,7 +282,11 @@ internal static class MomentsPublisher
         if (sessions == null || sessions.Current.IsOffscreen)
         {
             Click(Wait(() => Named(root, ControlType.Button, "微信"), 4));
-            sessions = Wait(() => Find(root, AutomationElement.AutomationIdProperty, "session_list"), 4);
+            sessions = Wait(() =>
+            {
+                var list = Find(root, AutomationElement.AutomationIdProperty, "session_list");
+                return list != null && !list.Current.IsOffscreen ? list : null;
+            }, 4);
         }
         if (sessions == null)
             throw new InvalidOperationException("Cannot identify the WeChat conversation list.");
@@ -397,7 +469,29 @@ internal static class MomentsPublisher
         string kind = item.Current.ClassName;
         string label = item.Current.Name;
         return kind == "mmui::ChatImageGroupItemView" || kind == "mmui::ChatImageItemView" ||
-            (kind == "mmui::ChatBubbleReferItemView" && (label.StartsWith("图片") || label.StartsWith("视频")));
+            IsVideoBubble(item) || (kind == "mmui::ChatBubbleReferItemView" && label.StartsWith("图片"));
+    }
+
+    private static bool IsVideoBubble(AutomationElement item)
+    {
+        string label = item.Current.Name;
+        return label.StartsWith("视频", StringComparison.Ordinal) && !label.StartsWith("视频号", StringComparison.Ordinal);
+    }
+
+    private static bool DownloadVideo(AutomationElement bubble, Point point)
+    {
+        string label = bubble.Current.Name;
+        if (label.Contains("下载") && !label.Contains("进度"))
+        {
+            ClickAt(bubble, point, false, false);
+            if (Wait(() => bubble.Current.Name == label ? null : bubble, 2) == null)
+                return false;
+        }
+        return Wait(() =>
+        {
+            string current = bubble.Current.Name;
+            return current.Contains("下载") || current.Contains("进度") ? null : bubble;
+        }, 30) != null;
     }
 
     private static string[] CopyMediaBubble(AutomationElement bubble, AutomationElement list, ref uint copied)
@@ -412,7 +506,10 @@ internal static class MomentsPublisher
         {
             if (x <= viewport.Left || x >= viewport.Right)
                 continue;
-            ClickAt(bubble, new Point { X = (int)x, Y = (int)y }, false, true);
+            var point = new Point { X = (int)x, Y = (int)y };
+            if (IsVideoBubble(bubble) && !DownloadVideo(bubble, point))
+                continue;
+            ClickAt(bubble, point, false, true);
             var copy = Wait(() => ClientWindow(window => window.Current.Name == "Weixin" &&
                 Named(window, ControlType.MenuItem, "复制") != null), 1);
             if (copy == null)
@@ -440,10 +537,16 @@ internal static class MomentsPublisher
 
     private static void PressEscape()
     {
-        RequireForeground(IntPtr.Zero);
-        var keys = new[] { new Input { Type = 1, Data = new InputData { Key = new Key { Vk = 0x1B } } },
-                           new Input { Type = 1, Data = new InputData { Key = new Key { Vk = 0x1B, Flags = 2 } } } };
-        SendInput((uint)keys.Length, keys, Marshal.SizeOf(typeof(Input)));
+        PressKey(0x1B, IntPtr.Zero);
+    }
+
+    private static void PressKey(ushort key, IntPtr window)
+    {
+        RequireForeground(window);
+        var keys = new[] { new Input { Type = 1, Data = new InputData { Key = new Key { Vk = key } } },
+                           new Input { Type = 1, Data = new InputData { Key = new Key { Vk = key, Flags = 2 } } } };
+        if (SendInput((uint)keys.Length, keys, Marshal.SizeOf(typeof(Input))) != keys.Length)
+            throw new InvalidOperationException("The key input could not be delivered to WeChat.");
         lastInput = LatestInput();
     }
 
@@ -465,6 +568,17 @@ internal static class MomentsPublisher
         var items = editor.FindAll(TreeScope.Descendants,
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem))
             .Cast<AutomationElement>().Where(item => !item.Current.IsOffscreen).ToArray();
+        if (photos == 0 && videos == 1 && items.Length == 0)
+        {
+            var containers = editor.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ClassNameProperty, "mmui::PublishComponent"));
+            var previews = containers.Cast<AutomationElement>().Where(item => !item.Current.IsOffscreen && item.Current.Name == "")
+                .SelectMany(item => item.FindAll(TreeScope.Children,
+                    new PropertyCondition(AutomationElement.ClassNameProperty, "mmui::XImageView")).Cast<AutomationElement>())
+                .Count(item => !item.Current.IsOffscreen && item.Current.ControlType == ControlType.Button);
+            var publish = Named(editor, ControlType.Button, "发表");
+            return previews == 1 && publish != null && publish.Current.IsEnabled;
+        }
         return items.Count(item => item.Current.Name == "图片") == photos
             && items.Count(item => item.Current.Name == "视频") == videos;
     }
@@ -605,6 +719,18 @@ internal static class MomentsPublisher
             throw new InvalidOperationException("Desktop input changed.");
     }
 
+    private static void WaitForForeground(IntPtr expected)
+    {
+        for (int attempt = 0; attempt < 18 && GetForegroundWindow() != expected; attempt++)
+        {
+            if (LatestInput() != lastInput) throw new InvalidOperationException("Desktop input changed.");
+            Thread.Sleep(100);
+        }
+        if (GetForegroundWindow() != expected && Owner(GetForegroundWindow()) == client && Owner(expected) == client)
+            Activate(expected);
+        RequireForeground(expected);
+    }
+
     private static void Activate(IntPtr window)
     {
         if (GetForegroundWindow() == window)
@@ -639,7 +765,7 @@ internal static class MomentsPublisher
         }
         if (GetForegroundWindow() != window && LatestInput() == lastInput)
         {
-            try { RootMain(window).SetFocus(); }
+            try { AutomationElement.FromHandle(window).SetFocus(); }
             catch (InvalidOperationException) { }
         }
         Thread.Sleep(300);
@@ -716,6 +842,8 @@ internal static class MomentsPublisher
             }
             if (window == audienceWindow || window == editorWindow || window == fileWindow)
                 PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
+            else if (fileWindow != IntPtr.Zero && Owner(fileWindow) == client && WindowClass(fileWindow) == "#32770")
+                PostMessage(fileWindow, 0x0010, IntPtr.Zero, IntPtr.Zero);
         }
         catch (Exception) { }
     }
