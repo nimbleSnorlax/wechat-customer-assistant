@@ -283,6 +283,7 @@ legend { margin-bottom:var(--space-2) }
 .operation-list li + li { border-block-start:1px solid var(--line) }
 .operation-heading { display:flex; justify-content:space-between; flex-wrap:wrap; gap:var(--space-1) var(--space-3) }
 .operation-text { margin-block-start:var(--space-1); white-space:pre-wrap }
+.operation-like-detail { margin-block-start:var(--space-2); padding-inline-start:var(--space-2); border-inline-start:2px solid var(--line) }
 .empty { min-height:12rem; display:grid; align-content:center; justify-items:start; padding:var(--space-5); gap:var(--space-2); color:var(--muted) }
 .empty h3 { color:var(--ink) }
 .more { margin:var(--space-3) var(--space-4); align-self:flex-start }
@@ -709,7 +710,11 @@ legend { margin-bottom:var(--space-2) }
     </section>
     <section data-panel="moments" hidden>
       <div class="moments-layout">
-        <form class="card" id="moments-settings-form">
+        <div class="inline" role="group" aria-label="朋友圈功能">
+          <button class="btn" type="button" data-moments-mode="publish" aria-pressed="true">自动发布</button>
+          <button class="btn" type="button" data-moments-mode="like" aria-pressed="false">自动点赞</button>
+        </div>
+        <form class="card" id="moments-settings-form" data-moments-panel="publish">
           <div class="card-head form-head"><div><h2>朋友圈设置</h2><p class="small">多个来源群共用每日发布上限。</p></div></div>
           <div class="panel-body">
             <div class="moments-controls">
@@ -754,6 +759,33 @@ legend { margin-bottom:var(--space-2) }
               <span class="small" id="moments-settings-feedback" role="status"></span>
             </div>
             <small id="moments-ai-label">AI 结合群聊上下文分组，工作台用本机微信发布。</small>
+          </div>
+        </form>
+        <form class="card" id="moments-like-form" data-moments-panel="like" hidden>
+          <div class="card-head form-head"><div><h2>自动点赞</h2><p class="small">从当前朋友圈列表读取最多 30 条动态，由 AI 筛选，已赞的会跳过。</p></div></div>
+          <div class="panel-body">
+            <div class="moments-controls">
+              <div class="field">
+                <label for="moments-like-prompt">点赞筛选提示词</label>
+                <textarea class="input" id="moments-like-prompt" rows="5" maxlength="2000" aria-describedby="moments-like-prompt-help"></textarea>
+                <small id="moments-like-prompt-help">使用「AI 配置」中的模型分析动态文字。留空会恢复默认规则。</small>
+              </div>
+              <div class="field moments-execution">
+                <label for="moments-like-limit">每天最多点赞（条）</label>
+                <input class="input moments-daily-limit" id="moments-like-limit" type="number" min="1" step="1" value="3" required>
+                <label class="choice"><input id="moments-like-schedule" type="checkbox">每天定时点赞</label>
+                <label for="moments-like-time">点赞时间（电脑本地时间）</label>
+                <input class="input moments-daily-limit" id="moments-like-time" type="time" value="09:30" disabled required>
+                <small>工作台会唤起已登录的微信窗口。定时点赞需要保持工作台运行。</small>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn primary" id="moments-like-save" type="submit" disabled>保存设置</button>
+              <button class="btn" id="moments-like-run" type="button" disabled>立即点赞</button>
+              <button class="btn" id="moments-like-open" type="button" disabled>打开微信朋友圈</button>
+              <button class="btn" id="moments-like-records" type="button">查看运行记录</button>
+            </div>
+            <p class="small" id="moments-like-feedback" role="status"></p>
           </div>
         </form>
       </div>
@@ -934,6 +966,8 @@ let lastUpdateCheckAt = -Infinity;
 let momentsGroups = [], momentsSelection = new Map();
 let momentsGroupsLoaded = false;
 let momentsRecordsRunning = false;
+let momentsMode = "publish";
+let likeSettings = null, likeSettingsDirty = false;
 const styleChats = new Set();
 const maxStyleChats = 20;
 const systemStyleAccounts = new Set(["filehelper","weixin","fmessage","medianote","newsapp","brandsessionholder",
@@ -1068,7 +1102,7 @@ function show(view, focusTab = false) {
   renderWorkspaceTabs(focusTab);
   paintHistoryActivity();
   if (settingsReady) loadVisibleModelPicker();
-  if (view === "moments" && !momentsGroupsLoaded) void loadMomentsSettings();
+  if (view === "moments") loadVisibleMomentsSettings();
   if (view === "knowledge") {
     refreshHistoryLearning();
     if (!historyCardsLoaded) loadHistoryCards();
@@ -1278,6 +1312,83 @@ $("moments-execute").addEventListener("click",() => {
     } catch(error) { note("moments-settings-feedback",error.message,true); }
   });
 });
+
+function loadVisibleMomentsSettings() {
+  if (momentsMode === "publish" && !momentsGroupsLoaded) void loadMomentsSettings();
+  if (momentsMode === "like" && likeSettings === null) void loadMomentsLikeSettings();
+}
+document.querySelectorAll("[data-moments-mode]").forEach(button => button.addEventListener("click",() => {
+  momentsMode = button.dataset.momentsMode;
+  document.querySelectorAll("[data-moments-mode]").forEach(item => item.setAttribute("aria-pressed",String(item === button)));
+  document.querySelectorAll("[data-moments-panel]").forEach(panel => { panel.hidden = panel.dataset.momentsPanel !== momentsMode; });
+  loadVisibleMomentsSettings();
+}));
+
+function momentsLikeButtons() {
+  const available = likeSettings?.available;
+  const actions = {save:!likeSettings?.editable, open:!available, run:!available || likeSettingsDirty};
+  for (const [name,disabled] of Object.entries(actions)) {
+    const button = $("moments-like-" + name);
+    button.disabled = disabled || button.hasAttribute("aria-busy");
+  }
+  $("moments-like-time").disabled = !$("moments-like-schedule").checked;
+}
+function editMomentsLikeSettings() {
+  likeSettingsDirty = true;
+  momentsLikeButtons();
+}
+function applyMomentsLikeSettings(data) {
+  likeSettings = data;
+  likeSettingsDirty = false;
+  $("moments-like-prompt").value = data.reviewPrompt;
+  $("moments-like-limit").value = data.dailyLimit;
+  $("moments-like-schedule").checked = data.scheduleEnabled;
+  $("moments-like-time").value = data.scheduleTime;
+  momentsLikeButtons();
+}
+async function loadMomentsLikeSettings() {
+  try {
+    const data = await request("/api/moments-like-settings");
+    applyMomentsLikeSettings(data);
+    note("moments-like-feedback",data.available ? "" : "识别微信账号后可执行点赞。");
+  } catch(error) { note("moments-like-feedback",error.message,true); }
+}
+["moments-like-limit","moments-like-schedule","moments-like-time","moments-like-prompt"].forEach(id => {
+  $(id).addEventListener("input",editMomentsLikeSettings);
+});
+$("moments-like-form").addEventListener("submit",event => {
+  event.preventDefault();
+  void pending($("moments-like-save"),"正在保存…",async () => {
+    try {
+      const data = await jsonRequest("/api/moments-like-settings","PUT",{
+        reviewPrompt:$("moments-like-prompt").value,
+        dailyLimit:Number($("moments-like-limit").value),
+        scheduleEnabled:$("moments-like-schedule").checked,
+        scheduleTime:$("moments-like-time").value
+      });
+      applyMomentsLikeSettings(data);
+      note("moments-like-feedback","已保存点赞设置。");
+    } catch(error) { note("moments-like-feedback",error.message,true); }
+  }).finally(momentsLikeButtons);
+});
+$("moments-like-run").addEventListener("click",() => {
+  void pending($("moments-like-run"),"正在启动…",async () => {
+    try {
+      await jsonRequest("/api/moments-like-run","POST",{});
+      note("moments-like-feedback","已启动点赞任务。");
+      openMomentsRecords();
+    } catch(error) { note("moments-like-feedback",error.message,true); }
+  }).finally(momentsLikeButtons);
+});
+$("moments-like-open").addEventListener("click",() => {
+  void pending($("moments-like-open"),"正在打开…",async () => {
+    try {
+      await jsonRequest("/api/moments-open","POST",{});
+      note("moments-like-feedback","已打开微信朋友圈。");
+    } catch(error) { note("moments-like-feedback",error.message,true); }
+  }).finally(momentsLikeButtons);
+});
+$("moments-like-records").addEventListener("click",openMomentsRecords);
 
 function showUpdateProgress(message, isError = false) {
   note("update-progress",message,isError);
@@ -1927,6 +2038,32 @@ function renderOperation(item, kind) {
     .format(new Date(item.completedAt)));
   date.dateTime = item.completedAt;
   if (kind === "moments") {
+    if (item.action === "like") {
+      const statuses = {running:"执行中",liked:"已完成",empty:"无新动态",blocked:"暂未完成",
+        unconfirmed:"等待微信确认",daily_limit:"达到今日上限",failed:"执行失败",interrupted:"执行中断"};
+      const trigger = item.trigger === "scheduled" ? "定时点赞" : "立即点赞";
+      heading.append(element("strong","",trigger + " · " + (statuses[item.state] || item.state)),date);
+      const counts = ["检查 " + item.scanned + " 条","已赞 " + item.liked + " 条","跳过已赞 " + item.alreadyLiked + " 条",
+        "每天最多 " + item.dailyLimit + " 条"];
+      if (Number.isInteger(item.approved)) counts.unshift("AI 筛选 " + item.reviewed + " 条，通过 " + item.approved + " 条");
+      if (item.skippedRecorded) counts.push("按记录跳过 " + item.skippedRecorded + " 条");
+      record.append(heading,element("p","small",counts.join(" · ")));
+      if (item.message) record.append(element("p","operation-text",item.message));
+      for (const like of item.likes || []) {
+        const detail = element("div","operation-like-detail");
+        const header = element("div","operation-heading");
+        const author = privacy ? "作者已隐藏" : like.author || "微信动态摘要";
+        const likedAt = element("time","small","点赞于 " + new Intl.DateTimeFormat("zh-CN",{
+          dateStyle:"medium",timeStyle:"medium"
+        }).format(new Date(like.likedAt)));
+        likedAt.dateTime = like.likedAt;
+        header.append(element("strong","",author),likedAt);
+        detail.append(header,element("p","operation-text",privacy ? "动态内容已隐藏" : like.content));
+        record.append(detail);
+      }
+      if (item.liked > (item.likes?.length || 0)) record.append(element("p","small","部分点赞缺少逐条明细。"));
+      return record;
+    }
     const statuses = {running:"执行中",awaiting_publish:"仅完成分组",waiting:"待补齐",empty:"无新素材",
       published:"已发布",unconfirmed:"等待微信回执",blocked:"暂未提交",material_missing:"原素材不可用",
       daily_limit:"达到今日上限",stopped:"已停止",failed:"执行失败",interrupted:"执行中断"};

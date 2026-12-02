@@ -1,4 +1,7 @@
+import base64
+import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import time
@@ -353,6 +356,121 @@ class MomentsExecutionTests(unittest.TestCase):
             self.assertEqual(records[1]["groups"][1]["duplicates"], 1)
             self.assertEqual(analyze.call_count, 2)
             publish.assert_called_once()
+
+
+class MomentsLikeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name)
+        server.init_database(path)
+        self.enterContext(patch.object(server, "ACTIVE_ACCOUNT", {"directory": path}))
+        self.enterContext(patch.object(server, "history_profile", return_value="owner"))
+        self.enterContext(patch.object(server, "read_settings",
+                                       return_value={"reply": {"baseUrl": "http://127.0.0.1", "model": "dp-f"}}))
+        self.posts = ["甲 今天顺利毕业", "乙 亲人离世，心情很沉重", "丙 新作品通过验收"]
+        entries = "".join("entry:" + base64.b64encode(post.encode()).decode() + "\n" for post in self.posts)
+        self.scan = subprocess.CompletedProcess([], 0, entries + "scan-complete\n", "")
+        self.model = self.enterContext(patch.object(server, "request_model", return_value=json.dumps({
+            "approve": [{"id": 1, "evidence": "顺利毕业"}, {"id": 3, "evidence": "通过验收"}],
+        })))
+
+    def save(self, daily_limit=3, scheduled=False):
+        self.assertFalse(server.moments_like_settings()["scheduleEnabled"])
+        return server.save_moments_like_settings({"reviewPrompt": "只赞值得祝贺的进展。", "dailyLimit": daily_limit,
+                                                 "scheduleEnabled": scheduled, "scheduleTime": "09:30"})
+
+    def wait_for_records(self):
+        deadline = time.monotonic() + 3
+        while server.MOMENTS_LIKE_RUN_LOCK.locked() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(server.MOMENTS_LIKE_RUN_LOCK.locked())
+        return server.operation_records("moments", "")["items"]
+
+    def test_manual_and_scheduled_likes_share_daily_limit_and_log(self):
+        self.save(scheduled=True)
+        scheduled_time = datetime.now().replace(hour=9, minute=30, second=0, microsecond=0)
+        manual = subprocess.CompletedProcess([], 0, "likes:5:2:2:2\n", "")
+        scheduled = subprocess.CompletedProcess([], 0, "likes:3:2:1:1\n", "")
+        with patch.object(server, "run_moments_desktop", side_effect=[self.scan, manual, self.scan, scheduled]) as desktop:
+            server.start_moments_like_run()
+            self.assertEqual(self.wait_for_records()[0]["alreadyLiked"], 2)
+            server.maybe_schedule_moments(scheduled_time)
+            self.wait_for_records()
+            server.maybe_schedule_moments(scheduled_time)
+            server.start_moments_like_run()
+            rows = self.wait_for_records()
+        self.assertEqual([(entry["action"], entry["trigger"], entry["state"], entry["liked"]) for entry in rows],
+                         [("like", "manual", "daily_limit", 0), ("like", "scheduled", "liked", 1),
+                          ("like", "manual", "liked", 2)])
+        self.assertEqual([call.args[1:3] for call in desktop.call_args_list[::2]],
+                         [("scan-likes", ["1", "30"])] * 2)
+        self.assertEqual([call.args[2][:2] for call in desktop.call_args_list[1::2]], [["3", "30"], ["1", "30"]])
+        self.assertEqual(desktop.call_args.args[2][2:],
+                         [hashlib.sha256(self.posts[index].encode()).hexdigest() for index in (0, 2)])
+        review = json.loads(self.model.call_args.args[1][1]["content"])
+        self.assertEqual(review["筛选规则"], "只赞值得祝贺的进展。")
+        self.assertEqual(rows[1]["approved"], 2)
+
+    def test_unconfirmed_like_consumes_daily_allowance(self):
+        self.save(daily_limit=1)
+        with patch.object(server, "run_moments_desktop", side_effect=[self.scan, None]) as desktop:
+            server.start_moments_like_run()
+            row = self.wait_for_records()[0]
+            self.assertEqual((row["state"], row["liked"], row["attempts"]), ("unconfirmed", 0, 1))
+            server.start_moments_like_run()
+            self.assertEqual(self.wait_for_records()[0]["state"], "daily_limit")
+        self.assertEqual(desktop.call_count, 2)
+
+    def test_invalid_review_cannot_send_likes(self):
+        self.save()
+        self.model.return_value = '{"approve":[{"id":99,"evidence":"不属于本轮"}]}'
+        with patch.object(server, "run_moments_desktop", return_value=self.scan) as desktop:
+            server.start_moments_like_run()
+            row = self.wait_for_records()[0]
+        self.assertEqual((row["state"], row["liked"], row["attempts"]), ("failed", 0, 0))
+        self.assertEqual(desktop.call_args.args[1], "scan-likes")
+
+    def test_confirmed_like_remains_successful_if_menu_cleanup_fails(self):
+        self.save(daily_limit=1)
+        confirmed = subprocess.CompletedProcess([], 0, "blocked:like_cleanup\nlikes:3:0:1:1\n", "")
+        with patch.object(server, "run_moments_desktop", side_effect=[self.scan, confirmed]):
+            server.start_moments_like_run()
+            row = self.wait_for_records()[0]
+        self.assertEqual((row["state"], row["liked"], row["attempts"]), ("liked", 1, 1))
+        self.assertIn("菜单关闭未确认", row["message"])
+
+    def test_recorded_like_is_skipped_before_review_on_later_run(self):
+        self.save()
+        first_key = hashlib.sha256(self.posts[0].encode()).hexdigest()
+        second_key = hashlib.sha256(self.posts[2].encode()).hexdigest()
+        receipt = subprocess.CompletedProcess([], 0,
+            f"liked-key:{first_key}\nliked-key:{second_key}\nlikes:3:1:1:1\n", "")
+        with patch.object(server, "run_moments_desktop", side_effect=[self.scan, receipt, self.scan]) as desktop:
+            server.start_moments_like_run()
+            self.assertEqual(self.wait_for_records()[0]["liked"], 1)
+            self.model.return_value = '{"approve":[]}'
+            server.start_moments_like_run()
+            row = self.wait_for_records()[0]
+        self.assertEqual((row["state"], row["skippedRecorded"], row["reviewed"]), ("empty", 2, 1))
+        self.assertEqual([call.args[1] for call in desktop.call_args_list], ["scan-likes", "like", "scan-likes"])
+        review = json.loads(self.model.call_args.args[1][1]["content"])
+        self.assertEqual([entry["描述"] for entry in review["动态"]], [self.posts[1]])
+
+    def test_only_confirmed_new_likes_get_per_post_details(self):
+        self.save()
+        first_key = hashlib.sha256(self.posts[0].encode()).hexdigest()
+        skipped_key = hashlib.sha256(self.posts[2].encode()).hexdigest()
+        author = base64.b64encode("甲".encode()).decode()
+        receipt = subprocess.CompletedProcess([], 0,
+            f"liked-key:{skipped_key}\nliked-key:{first_key}\n"
+            f"liked-detail|{first_key}|2026-12-01T13:28:02.7163981Z\n"
+            f"liked-author|{first_key}|{author}\nlikes:3:1:1:1\n", "")
+        with patch.object(server, "run_moments_desktop", side_effect=[self.scan, receipt]):
+            server.start_moments_like_run()
+            row = self.wait_for_records()[0]
+        self.assertEqual(row["likes"], [{"author": "甲", "content": "今天顺利毕业",
+                                         "likedAt": "2026-12-01T13:28:02+00:00"}])
 
 
 class WeChatWindowSetupTests(unittest.TestCase):

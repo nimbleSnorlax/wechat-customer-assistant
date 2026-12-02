@@ -21,19 +21,22 @@ internal static class MomentsPublisher
     private static IntPtr fileWindow;
     private static IntPtr editorWindow;
     private static IntPtr audienceWindow;
+    private static int scanned, alreadyLiked, liked, likeAttempts, likeMatches, likeMenus;
 
     [STAThread]
     private static int Main(string[] args)
     {
         Console.InputEncoding = new UTF8Encoding(false);
         Console.OutputEncoding = new UTF8Encoding(false);
+        bool like = args.Length == 3 && args[1] == "like";
+        bool scanLikes = args.Length == 3 && args[1] == "scan-likes";
         try
         {
             if (!SetProcessDpiAwarenessContext(new IntPtr(-4)))
                 SetProcessDPIAware();
             stage = "account";
             if (args.Length != 3 || !int.TryParse(args[0], out client) || string.IsNullOrWhiteSpace(args[2])
-                || (args[1] != "private" && args[1] != "public" && args[1] != "export"))
+                || (!like && !scanLikes && args[1] != "private" && args[1] != "public" && args[1] != "export" && args[1] != "open"))
                 throw new InvalidOperationException();
             var inputs = new List<string>();
             for (string line = Console.ReadLine(); line != null; line = Console.ReadLine())
@@ -48,6 +51,16 @@ internal static class MomentsPublisher
                     var root = OpenClient(args[2]);
                     if (args[1] == "export")
                         ExportMedia(root, inputs);
+                    else if (args[1] == "open")
+                    {
+                        OpenMoments(root);
+                        Console.WriteLine("opened");
+                    }
+                    else if (like || scanLikes)
+                    {
+                        LikeMoments(root, args[2], inputs, scanLikes);
+                        if (scanLikes) Console.WriteLine("scan-complete");
+                    }
                     else
                     {
                         if (inputs.Count < 2 || inputs.Count > 10 ||
@@ -64,9 +77,17 @@ internal static class MomentsPublisher
         {
             if (!clickedPublish)
                 CancelOwnWindows();
-            Console.WriteLine((clickedPublish ? "unknown:" : "blocked:") + stage);
+            Console.WriteLine((clickedPublish || likeAttempts > liked ? "unknown:" : "blocked:") + stage);
             Console.Error.WriteLine(error.GetType().Name + (error is InvalidOperationException
                 ? ": " + error.Message : ""));
+        }
+        finally
+        {
+            if (like)
+            {
+                Console.WriteLine("likes:{0}:{1}:{2}:{3}", scanned, alreadyLiked, liked, likeAttempts);
+                Console.WriteLine("like-matches:{0}:{1}", likeMatches, likeMenus);
+            }
         }
         return 0;
     }
@@ -118,26 +139,296 @@ internal static class MomentsPublisher
         return root;
     }
 
-    private static void Publish(AutomationElement root, string caption, List<string> files, string visibility)
+    private static AutomationElement OpenMoments(AutomationElement root)
     {
         stage = "moments";
-            AutomationElement camera = Camera(root);
+        AutomationElement camera = Camera(root);
+        if (camera == null)
+        {
+            Click(Wait(() => Named(root, ControlType.Button, "发现"), 5));
+            camera = Wait(() => Camera(root), 2);
             if (camera == null)
             {
-                Click(Wait(() => Named(root, ControlType.Button, "发现"), 5));
-                camera = Wait(() => Camera(root), 2);
-                if (camera == null)
+                var menu = Named(root, ControlType.List, "发现");
+                if (menu != null)
                 {
-                    var menu = Named(root, ControlType.List, "发现");
-                    if (menu != null)
-                    {
-                        Click(Named(menu, ControlType.Button, "朋友圈"));
-                        camera = Wait(() => Camera(root), 5);
-                    }
+                    Click(Named(menu, ControlType.Button, "朋友圈"));
+                    camera = Wait(() => Camera(root), 5);
                 }
             }
-            if (camera == null)
-                throw new InvalidOperationException();
+        }
+        if (camera == null)
+            throw new InvalidOperationException();
+        return camera;
+    }
+
+    private static AutomationElement LikeFeed(AutomationElement root)
+    {
+        var list = Find(root, AutomationElement.AutomationIdProperty, "sns_list");
+        return list != null && !list.Current.IsOffscreen && list.Current.ClassName == "mmui::TimeLineListView" ? list : null;
+    }
+
+    private static AutomationElementCollection LikeRows(AutomationElement list)
+    {
+        return list.FindAll(TreeScope.Children, new OrCondition(
+            new PropertyCondition(AutomationElement.ClassNameProperty, "mmui::TimelineContentCell"),
+            new PropertyCondition(AutomationElement.ClassNameProperty, "mmui::TimelineGridImageCell")));
+    }
+
+    private static bool AtLikeFeedTop(AutomationElement list, double scale)
+    {
+        var first = list.FindFirst(TreeScope.Children, Condition.TrueCondition);
+        if (first == null || first.Current.ClassName != "mmui::TimelineCell")
+            return false;
+        var header = first.Current.BoundingRectangle;
+        return header.Height > 150 * scale && header.Top >= list.Current.BoundingRectangle.Top - scale;
+    }
+
+    private static void LikeMoments(AutomationElement root, string expectedName, List<string> arguments, bool scan)
+    {
+        int limit, scanLimit;
+        if ((scan ? arguments.Count != 2 : arguments.Count < 3) || !int.TryParse(arguments[0], out limit)
+            || !int.TryParse(arguments[1], out scanLimit) || limit < 1 || limit > scanLimit || scanLimit > 30)
+            throw new InvalidOperationException();
+        var approved = new HashSet<string>(arguments.Skip(2), StringComparer.Ordinal);
+        if (approved.Count > scanLimit || approved.Any(key => !Regex.IsMatch(key, @"\A[a-f0-9]{64}\z")))
+            throw new InvalidOperationException();
+
+        var window = Handle(root);
+        uint dpi = GetDpiForWindow(window);
+        double scale = dpi == 0 ? 1.0 : dpi / 96.0;
+        OpenMoments(root);
+        DismissLikeMenu(root);
+        stage = "like_feed";
+        var feed = Wait(() => LikeFeed(root), 6);
+        if (feed == null)
+            throw new InvalidOperationException("The accessible Moments list did not appear.");
+
+        var toolbar = Find(root, AutomationElement.AutomationIdProperty, "sns_window_tool_bar");
+        var refresh = scan && toolbar != null ? Named(toolbar, ControlType.Button, "刷新") : null;
+        if (refresh != null && refresh.Current.IsEnabled)
+        {
+            stage = "like_refresh";
+            Click(refresh);
+            feed = Wait(() => LikeFeed(root), 6);
+            if (feed == null)
+                throw new InvalidOperationException("The Moments list did not return after refreshing.");
+        }
+        stage = "like_feed";
+        for (int attempt = 0; attempt < 4 && !AtLikeFeedTop(feed, scale); attempt++)
+        {
+            ScrollLikeFeed(root, feed, 24000);
+            feed = Wait(() => LikeFeed(root), 3);
+            if (feed == null)
+                throw new InvalidOperationException("The Moments list did not return while returning to the top.");
+        }
+        var checkedRows = new HashSet<string>(StringComparer.Ordinal);
+        var elapsed = Stopwatch.StartNew();
+        int passesWithoutNewRows = 0;
+        // After analysis, new arrivals can push approved posts below the original window.
+        int rowLimit = scan ? scanLimit : scanLimit * 3;
+        while (scanned < rowLimit && liked < limit && (scan || approved.Count > 0) && elapsed.Elapsed.TotalSeconds < 65)
+        {
+            var viewport = feed.Current.BoundingRectangle;
+            var rows = LikeRows(feed);
+            double top = rows.Count == 0 ? 0 : rows[0].Current.BoundingRectangle.Top;
+            foreach (AutomationElement row in rows)
+            {
+                if (scanned == rowLimit || liked == limit || elapsed.Elapsed.TotalSeconds >= 65)
+                    return;
+                var bounds = row.Current.BoundingRectangle;
+                double menuY = bounds.Bottom - 11 * scale;
+                if (row.Current.IsOffscreen || bounds.IsEmpty || menuY < viewport.Top || menuY >= viewport.Bottom)
+                    continue;
+                string name = row.Current.Name;
+                if (string.IsNullOrWhiteSpace(name))
+                    continue;
+                // The accessibility label ends with WeChat's relative timestamp.
+                string description = Regex.Replace(name.Trim(), @"\s+(?:刚刚|\d+\s*(?:分钟|小时)前)$", "");
+                if (string.IsNullOrWhiteSpace(description) || !checkedRows.Add(description))
+                    continue;
+                scanned++;
+                if (scan)
+                {
+                    if (description.Length <= 2400)
+                        Console.WriteLine("entry:" + Convert.ToBase64String(Encoding.UTF8.GetBytes(description)));
+                    continue;
+                }
+                string postKey;
+                using (var hash = SHA256.Create())
+                    postKey = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(description)))
+                        .Replace("-", "").ToLowerInvariant();
+                if (!approved.Remove(postKey))
+                    continue;
+                likeMatches++;
+                var menu = OpenLikeMenu(root, row, name, scale);
+                if (menu == null)
+                    continue;
+                likeMenus++;
+                if (HasLike(menu))
+                {
+                    alreadyLiked++;
+                    Console.WriteLine("liked-key:" + postKey);
+                    DismissLikeMenu(root);
+                    continue;
+                }
+                var button = Named(menu, ControlType.Button, "赞");
+                if (button == null || !button.Current.IsEnabled)
+                {
+                    DismissLikeMenu(root);
+                    continue;
+                }
+                VerifyAccount(window, expectedName);
+                stage = "like_receipt";
+                likeAttempts++;
+                Click(button, requiredName: "赞");
+                if (Wait(() => LikeMenu(root) == null ? root : null, 3) == null
+                    || !HasLike(OpenLikeMenu(root, row, name, scale)))
+                    throw new InvalidOperationException("WeChat did not confirm the like.");
+                liked++;
+                Console.WriteLine("liked-key:" + postKey);
+                Console.WriteLine("liked-detail|" + postKey + "|" +
+                    DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture));
+                DismissLikeMenu(root);
+                string author = ReadLikedPostAuthor(root, feed, name, scale);
+                if (author.Length > 0)
+                    Console.WriteLine("liked-author|" + postKey + "|" +
+                        Convert.ToBase64String(Encoding.UTF8.GetBytes(author)));
+            }
+            if (liked == limit || scanned == rowLimit)
+                break;
+            stage = "like_feed";
+            ScrollLikeFeed(root, feed);
+            feed = Wait(() => LikeFeed(root), 3);
+            if (feed == null)
+                throw new InvalidOperationException("The Moments list did not return after scrolling.");
+            var nextRows = LikeRows(feed);
+            bool moved = nextRows.Count != rows.Count
+                || (nextRows.Count > 0 && (!Automation.Compare(nextRows[0], rows[0])
+                    || nextRows[0].Current.BoundingRectangle.Top != top));
+            passesWithoutNewRows = moved ? 0 : passesWithoutNewRows + 1;
+            if (passesWithoutNewRows == 4)
+                break;
+        }
+    }
+
+    private static Point LikeRowPoint(AutomationElement row, double scale)
+    {
+        // WeChat paints the action button inside a centred 560-DIP card.
+        // Its accessibility list item spans the entire list and has no child controls.
+        var bounds = row.Current.BoundingRectangle;
+        double right = bounds.Left + (bounds.Width + Math.Min(bounds.Width, 560 * scale)) / 2;
+        return new Point {
+            X = (int)Math.Round(right - 39 * scale),
+            Y = (int)Math.Round(bounds.Bottom - 11 * scale)
+        };
+    }
+
+    private static string ReadLikedPostAuthor(AutomationElement root, AutomationElement feed, string name, double scale)
+    {
+        stage = "like_detail";
+        Predicate<AutomationElement> isCard = item => item.Current.ClassName == "mmui::ProfileUniquePop";
+        if (ClientWindow(isCard) != null)
+            return "";
+        var matches = LikeRows(feed).Cast<AutomationElement>()
+            .Where(item => !item.Current.IsOffscreen && item.Current.Name == name).Take(2).ToArray();
+        if (matches.Length != 1)
+            return "";
+        var row = matches[0];
+        var bounds = row.Current.BoundingRectangle;
+        var avatar = new Point {
+            X = (int)Math.Round(bounds.Left + (bounds.Width - Math.Min(bounds.Width, 560 * scale)) / 2 + 44 * scale),
+            Y = (int)Math.Round(bounds.Top + 42 * scale)
+        };
+        var point = new System.Windows.Point(avatar.X, avatar.Y);
+        if (!feed.Current.BoundingRectangle.Contains(point)
+            || !Automation.Compare(AutomationElement.FromPoint(point), row))
+            return "";
+        ClickLikeRow(row, name, avatar);
+        var card = Wait(() => ClientWindow(isCard), 2);
+        if (card == null)
+            return "";
+        var display = Find(card, AutomationElement.AutomationIdProperty, "right_v_view.nickname_button_view.display_name_text");
+        string author = display == null ? "" : display.Current.Name.Trim();
+        IntPtr handle = Handle(card);
+        RequireForeground(IntPtr.Zero);
+        if (handle == IntPtr.Zero || handle == Handle(root) || Owner(handle) != client
+            || !PostMessage(handle, 0x0010, IntPtr.Zero, IntPtr.Zero)
+            || Wait(() => ClientWindow(isCard) == null ? root : null, 2) == null)
+            throw new InvalidOperationException("The author's card did not close.");
+        Activate(Handle(root));
+        return author;
+    }
+
+    private static void ClickLikeRow(AutomationElement row, string expected, Point point)
+    {
+        var hit = AutomationElement.FromPoint(new System.Windows.Point(point.X, point.Y));
+        if (!Automation.Compare(hit, row) || row.Current.Name != expected || row.Current.IsOffscreen)
+            throw new InvalidOperationException("The post changed before the click.");
+        ClickAt(row, point, false, false);
+    }
+
+    private static AutomationElement LikeMenu(AutomationElement root)
+    {
+        var menu = Find(root, AutomationElement.ClassNameProperty, "mmui::TimelineFloatMenu");
+        return menu != null && !menu.Current.IsOffscreen ? menu : null;
+    }
+
+    private static AutomationElement OpenLikeMenu(AutomationElement root, AutomationElement row, string name, double scale)
+    {
+        stage = "like_menu";
+        if (LikeMenu(root) != null)
+            throw new InvalidOperationException("A post menu is already open.");
+        Point point = LikeRowPoint(row, scale);
+        ClickLikeRow(row, name, point);
+        var menu = Wait(() => LikeMenu(root), 3);
+        if (menu == null)
+            return null;
+        var bounds = menu.Current.BoundingRectangle;
+        if (point.X - bounds.Right < 5 * scale || point.X - bounds.Right > 40 * scale
+            || Math.Abs(point.Y - bounds.Top - bounds.Height / 2) > 8 * scale)
+            throw new InvalidOperationException("The post menu does not belong to the selected row.");
+        return menu;
+    }
+
+    private static bool HasLike(AutomationElement menu)
+    {
+        return menu != null && Named(menu, ControlType.Button, "赞") == null
+            && new[] { "取消赞", "取消点赞", "取消" }.Any(label => Named(menu, ControlType.Button, label) != null);
+    }
+
+    private static void DismissLikeMenu(AutomationElement root)
+    {
+        var menu = LikeMenu(root);
+        if (menu == null)
+            return;
+        stage = "like_cleanup";
+        RequireForeground(IntPtr.Zero);
+        IntPtr handle = Handle(menu);
+        if (handle == IntPtr.Zero || handle == Handle(root) || Owner(handle) != client
+            || !PostMessage(handle, 0x0010, IntPtr.Zero, IntPtr.Zero)
+            || Wait(() => LikeMenu(root) == null ? root : null, 2) == null)
+            throw new InvalidOperationException("The post menu did not close.");
+    }
+
+    private static void ScrollLikeFeed(AutomationElement root, AutomationElement list, int delta = -600)
+    {
+        var bounds = list.Current.BoundingRectangle;
+        var point = new Point { X = (int)(bounds.Left + bounds.Width / 2), Y = (int)(bounds.Top + bounds.Height / 2) };
+        IntPtr window = Handle(root);
+        RequireForeground(window);
+        if (GetAncestor(WindowFromPoint(point), 2) != window)
+            throw new InvalidOperationException("The Moments scroll point is covered by another window.");
+        if (!SetCursorPos(point.X, point.Y))
+            throw new InvalidOperationException("Could not position the pointer over the Moments list.");
+        mouse_event(0x0800, 0, 0, unchecked((uint)delta), UIntPtr.Zero);
+        lastInput = LatestInput();
+        Thread.Sleep(360);
+    }
+
+    private static void Publish(AutomationElement root, string caption, List<string> files, string visibility)
+    {
+            AutomationElement camera = OpenMoments(root);
 
             stage = "files";
             if (files.Count == 0)
@@ -733,12 +1024,21 @@ internal static class MomentsPublisher
 
     private static void Activate(IntPtr window)
     {
-        if (GetForegroundWindow() == window)
+        if (GetForegroundWindow() == window && !IsIconic(window) && IsWindowVisible(window))
             return;
         if (LatestInput() != lastInput)
             throw new InvalidOperationException("Desktop input changed.");
         if (IsIconic(window) || !IsWindowVisible(window))
+        {
             ShowWindowAsync(window, 9);
+            for (int attempt = 0; attempt < 18 && (IsIconic(window) || !IsWindowVisible(window)); attempt++)
+            {
+                if (LatestInput() != lastInput) throw new InvalidOperationException("Desktop input changed.");
+                Thread.Sleep(100);
+            }
+            if (IsIconic(window) || !IsWindowVisible(window))
+                throw new InvalidOperationException("WeChat could not restore its main window.");
+        }
         SetForegroundWindow(window);
         if (GetForegroundWindow() != window)
         {
@@ -772,7 +1072,7 @@ internal static class MomentsPublisher
         RequireForeground(window);
     }
 
-    private static void Click(AutomationElement item, bool final = false)
+    private static void Click(AutomationElement item, bool final = false, string requiredName = null)
     {
         if (item == null || !item.Current.IsEnabled || item.Current.IsOffscreen)
             throw new InvalidOperationException();
@@ -780,10 +1080,10 @@ internal static class MomentsPublisher
         if (bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0)
             throw new InvalidOperationException();
         var point = new Point { X = (int)(bounds.Left + bounds.Width / 2), Y = (int)(bounds.Top + bounds.Height / 2) };
-        ClickAt(item, point, final, false);
+        ClickAt(item, point, final, false, requiredName);
     }
 
-    private static void ClickAt(AutomationElement item, Point point, bool final, bool right)
+    private static void ClickAt(AutomationElement item, Point point, bool final, bool right, string requiredName = null)
     {
         IntPtr target = GetAncestor(WindowFromPoint(point), 2);
         if (target == IntPtr.Zero || !Within(item, target))
@@ -791,6 +1091,14 @@ internal static class MomentsPublisher
         RequireForeground(GetWindow(target, 4) == GetForegroundWindow() ? IntPtr.Zero : target);
         if (!SetCursorPos(point.X, point.Y))
             throw new InvalidOperationException();
+        if (requiredName != null)
+        {
+            var hit = AutomationElement.FromPoint(new System.Windows.Point(point.X, point.Y));
+            while (hit != null && !Automation.Compare(hit, item))
+                hit = TreeWalker.RawViewWalker.GetParent(hit);
+            if (hit == null || !item.Current.IsEnabled || item.Current.IsOffscreen || item.Current.Name.Trim() != requiredName)
+                throw new InvalidOperationException("The like button changed before input.");
+        }
         // Mark the attempt before any publish input. An interruption after this point
         // requires a WeChat database receipt before the workbench can proceed.
         clickedPublish = clickedPublish || final;
@@ -876,6 +1184,7 @@ internal static class MomentsPublisher
     [DllImport("user32.dll")] private static extern bool EnumWindows(WindowCallback callback, IntPtr data);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr window);
