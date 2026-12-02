@@ -17,85 +17,121 @@ internal sealed class SetupProgress
     }
 }
 
-internal sealed class SetupWizard : Form
+internal sealed class SetupWizard : RoundedWindow
 {
     private readonly TextBox directory = new TextBox();
     private readonly Button browse = new Button { Text = "浏览…" };
     private readonly Button install = new Button { Text = "安装" };
     private readonly Button cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel };
-    private readonly Button copy = new Button { Text = "复制诊断", Enabled = false, AutoSize = true };
+    private readonly Button copy = new Button { Text = "复制诊断", Visible = false };
     private readonly TextBox details = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical };
     private readonly Label status = new Label();
-    private readonly ProgressBar progressBar = new ProgressBar { Dock = DockStyle.Fill, Height = 16, Visible = false };
+    private readonly ProgressBar progressBar = new ProgressBar { Dock = DockStyle.Fill, Height = 12, Visible = false };
+    private WindowStyle style { get { return Style; } }
     private readonly Action<string, IProgress<SetupProgress>> apply;
     private readonly bool existing;
     private bool busy;
     private bool expanded;
 
-    internal SetupWizard(string target, bool existing, Action<string, IProgress<SetupProgress>> apply)
+    internal SetupWizard(string target, bool existing, Action<string, IProgress<SetupProgress>> apply) : base(resizable: false)
     {
         this.apply = apply;
         this.existing = existing;
         Text = "微信客服助手安装向导";
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
-        FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
         AutoScaleMode = AutoScaleMode.Font;
         Font = SystemFonts.MessageBoxFont;
-        ClientSize = new Size(570, 195);
+        ClientSize = new Size(620, 354);
 
         var body = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill, Padding = new Padding(16), ColumnCount = 2, RowCount = 6
+            Dock = DockStyle.Fill, Padding = new Padding(22), ColumnCount = 1, RowCount = 3
         };
         body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        body.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        for (int row = 0; row < 4; row++) body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        var label = new Label { Text = "安装目录", AutoSize = true, Margin = new Padding(3, 3, 3, 5) };
-        body.Controls.Add(label, 0, 0);
+        var headingFont = new Font(Font.FontFamily, Font.Size + 8, FontStyle.Bold);
+        var heading = new Label
+        {
+            Text = "安装微信客服助手", AutoSize = true, Margin = new Padding(0, 0, 0, 12), Font = headingFont
+        };
+        heading.Disposed += (sender, args) => headingFont.Dispose();
+        body.Controls.Add(heading, 0, 0);
+
+        var card = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 5, Margin = Padding.Empty,
+            Padding = new Padding(16), BackColor = style.Panel,
+        };
+        card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        card.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (int row = 0; row < 4; row++) card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        card.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        style.Round(card, 20);
+        body.Controls.Add(card, 0, 1);
+
+        var label = new Label { Text = "安装目录", AutoSize = true, Margin = new Padding(0, 0, 0, 6) };
+        card.Controls.Add(label, 0, 0);
         directory.Text = target;
+        directory.AccessibleName = label.Text;
         directory.ReadOnly = existing;
-        directory.Dock = DockStyle.Fill;
-        body.Controls.Add(directory, 0, 1);
-        browse.AutoSize = true;
+        directory.Dock = DockStyle.Top;
+        directory.BackColor = style.Field;
+        directory.ForeColor = style.HighContrast ? SystemColors.WindowText : style.Ink;
+        if (!style.HighContrast) directory.BorderStyle = BorderStyle.None;
+        var pathField = new Panel
+        {
+            Dock = DockStyle.Fill, Padding = new Padding(10, 9, 10, 0), Margin = new Padding(0, 0, 8, 0),
+            Height = 36, BackColor = style.Field,
+        };
+        pathField.Controls.Add(directory);
+        style.Round(pathField, 11);
+        card.Controls.Add(pathField, 0, 1);
+        style.StyleButton(browse);
+        browse.Margin = Padding.Empty;
         browse.Enabled = !existing;
         browse.Click += Browse;
-        body.Controls.Add(browse, 1, 1);
+        card.Controls.Add(browse, 1, 1);
         status.Dock = DockStyle.Fill;
         status.AutoSize = true;
-        status.MaximumSize = new Size(526, 0);
-        status.Margin = new Padding(3, 10, 3, 8);
+        status.MaximumSize = new Size(530, 0);
+        status.Margin = new Padding(0, 10, 0, 8);
+        status.ForeColor = style.Muted;
         status.Text = existing ? "已找到原来的安装目录，继续时会保留现有配置和数据。"
                                : "直接点「安装」即可使用默认目录。也可以输入新路径或点「浏览」。";
-        body.Controls.Add(status, 0, 2);
-        body.SetColumnSpan(status, 2);
-        body.Controls.Add(progressBar, 0, 3);
-        body.SetColumnSpan(progressBar, 2);
+        card.Controls.Add(status, 0, 2);
+        card.SetColumnSpan(status, 2);
+        card.Controls.Add(progressBar, 0, 3);
+        card.SetColumnSpan(progressBar, 2);
         details.Dock = DockStyle.Fill;
         details.Visible = false;
-        body.Controls.Add(details, 0, 4);
-        body.SetColumnSpan(details, 2);
+        details.AccessibleName = "安装诊断";
+        details.BackColor = style.Field;
+        details.ForeColor = directory.ForeColor;
+        if (!style.HighContrast) details.BorderStyle = BorderStyle.None;
+        card.Controls.Add(details, 0, 4);
+        card.SetColumnSpan(details, 2);
         var buttons = new FlowLayoutPanel
         {
             FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Fill,
-            Margin = new Padding(0, 9, 0, 0), WrapContents = false
+            Margin = new Padding(0, 12, 0, 0), WrapContents = false
         };
-        cancel.AutoSize = true;
-        install.AutoSize = true;
+        style.StyleButton(install, primary: true);
+        style.StyleButton(cancel);
+        style.StyleButton(copy);
         install.Text = existing ? "继续" : "安装";
         install.Click += Apply;
         copy.Click += Copy;
-        buttons.Controls.Add(cancel);
         buttons.Controls.Add(install);
+        buttons.Controls.Add(cancel);
         buttons.Controls.Add(copy);
-        body.Controls.Add(buttons, 0, 5);
-        body.SetColumnSpan(buttons, 2);
-        Controls.Add(body);
+        body.Controls.Add(buttons, 0, 2);
+        Content.Controls.Add(body);
         AcceptButton = install;
         CancelButton = cancel;
         ActiveControl = install;
@@ -118,7 +154,8 @@ internal sealed class SetupWizard : Form
         string selected = directory.Text;
         SetBusy(true);
         details.Visible = false;
-        copy.Enabled = false;
+        copy.Visible = false;
+        status.ForeColor = style.Muted;
         status.Text = "正在检查安装目录…";
         progressBar.Style = ProgressBarStyle.Marquee;
         progressBar.Value = 0;
@@ -140,6 +177,7 @@ internal sealed class SetupWizard : Form
             return;
         }
         install.Text = "重试";
+        status.ForeColor = style.Danger;
         status.Text = failure.Advice;
         details.Text = failure.Summary;
         if (!expanded)
@@ -149,7 +187,7 @@ internal sealed class SetupWizard : Form
         }
         details.Visible = true;
         copy.Tag = failure.Details;
-        copy.Enabled = true;
+        copy.Visible = true;
     }
 
     private void ShowProgress(SetupProgress progress)
@@ -179,7 +217,7 @@ internal sealed class SetupWizard : Form
         try { Clipboard.SetText((string)copy.Tag); }
         catch (ExternalException)
         {
-            MessageBox.Show(this, "剪贴板暂时不可用，可以选中诊断文字后再复制。", Text);
+            ShowMessage(Text, "剪贴板暂时不可用，可以选中诊断文字后再复制。", this);
         }
     }
 

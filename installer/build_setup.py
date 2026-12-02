@@ -118,7 +118,7 @@ def build(repository, output, release_version=None, reader_source=None):
         starter = staging / "WeChatAssistant.exe"
         components = webview_components(staging)
         compile_cs("Start.cs", starter, "/platform:x64", "/r:System.Drawing.dll", "/r:System.Net.Http.dll",
-                   *(f"/r:{path}" for path in components[:2]))
+                   str(HERE / "WindowStyle.cs"), *(f"/r:{path}" for path in components[:2]))
         dependencies = staging / "reader-dependencies"
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "--target", str(dependencies), "--ignore-installed",
@@ -169,7 +169,7 @@ def build(repository, output, release_version=None, reader_source=None):
             archive.writestr(".run/sdk/" + BRIDGE_MARKER, BRIDGE_VERSION + "\n")
         compile_cs("Setup.cs", output, "/r:Microsoft.CSharp.dll", "/r:System.Drawing.dll", "/r:System.IO.Compression.dll",
                    "/r:System.IO.Compression.FileSystem.dll", f"/resource:{payload},WorkbenchPayload",
-                   str(HERE / "SetupWizard.cs"), str(HERE / "SetupDiagnostics.cs"))
+                   str(HERE / "SetupWizard.cs"), str(HERE / "SetupDiagnostics.cs"), str(HERE / "WindowStyle.cs"))
     print(output)
 
 

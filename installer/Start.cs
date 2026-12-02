@@ -66,19 +66,20 @@ internal static class Launcher
         }
         catch (Exception error)
         {
-            MessageBox.Show(error.Message, "微信助手启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            RoundedWindow.ShowMessage("微信助手启动失败", error.Message);
             return 1;
         }
     }
 }
 
-internal sealed class WorkbenchWindow : Form
+internal sealed class WorkbenchWindow : RoundedWindow
 {
     private const string AppName = "微信客服助手";
     private readonly Uri address;
     private readonly string profileDirectory;
     private readonly Process launcher;
     private readonly WebView2 view = new WebView2();
+    private readonly TableLayoutPanel loading = new TableLayoutPanel();
     private readonly Label status = new Label();
     private readonly Button action = new Button();
     private readonly NotifyIcon tray = new NotifyIcon();
@@ -89,7 +90,7 @@ internal sealed class WorkbenchWindow : Form
     private bool exiting;
     private bool allowClose;
 
-    internal WorkbenchWindow(string home, int port, Process launcher, EventWaitHandle activation)
+    internal WorkbenchWindow(string home, int port, Process launcher, EventWaitHandle activation) : base(resizable: true)
     {
         address = new Uri("http://127.0.0.1:" + port + "/");
         profileDirectory = Path.Combine(home, "data", "desktop-webview");
@@ -100,18 +101,40 @@ internal sealed class WorkbenchWindow : Form
         MinimumSize = new Size(420, 400);
         ClientSize = new Size(1200, 800);
         AutoScaleMode = AutoScaleMode.Dpi;
+        var style = Style;
 
         view.Dock = DockStyle.Fill;
+        view.DefaultBackgroundColor = style.Canvas;
         view.Visible = false;
+        loading.Dock = DockStyle.Fill;
+        loading.ColumnCount = 3;
+        loading.RowCount = 3;
+        loading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        loading.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        loading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        loading.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        loading.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        loading.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        var message = new TableLayoutPanel
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Anchor = AnchorStyles.None,
+            ColumnCount = 1, RowCount = 2, Padding = new Padding(22, 16, 22, 16), BackColor = style.Panel,
+        };
+        style.Round(message, 20);
+        status.AutoSize = true;
+        status.Anchor = AnchorStyles.None;
+        status.MaximumSize = new Size(330, 0);
         status.TextAlign = ContentAlignment.MiddleCenter;
-        status.Dock = DockStyle.Fill;
-        action.Dock = DockStyle.Bottom;
-        action.AutoSize = true;
+        style.StyleButton(action, primary: true);
+        action.Anchor = AnchorStyles.None;
+        action.Margin = new Padding(0, 10, 0, 0);
         action.Visible = false;
         action.Click += OnAction;
-        Controls.Add(status);
-        Controls.Add(action);
-        Controls.Add(view);
+        message.Controls.Add(status, 0, 0);
+        message.Controls.Add(action, 0, 1);
+        loading.Controls.Add(message, 1, 1);
+        Content.Controls.Add(loading);
+        Content.Controls.Add(view);
         trayMenu.Items.Add("打开", null, (sender, args) => RestoreWindow());
         exitItem = (ToolStripMenuItem)trayMenu.Items.Add("退出", null, ExitFromTray);
         tray.Text = AppName;
@@ -209,7 +232,7 @@ internal sealed class WorkbenchWindow : Form
     {
         action.Visible = false;
         view.Visible = false;
-        status.Visible = true;
+        loading.Visible = true;
         status.Text = "正在打开" + AppName + "…";
         installingRuntime = false;
         try
@@ -236,7 +259,7 @@ internal sealed class WorkbenchWindow : Form
             }
             await WaitForServer();
             if (IsDisposed) return;
-            status.Visible = false;
+            loading.Visible = false;
             view.Visible = true;
             view.CoreWebView2.Navigate(address.AbsoluteUri);
         }
@@ -289,7 +312,7 @@ internal sealed class WorkbenchWindow : Form
     private void ShowError(string text)
     {
         view.Visible = false;
-        status.Visible = true;
+        loading.Visible = true;
         status.Text = text;
         action.Text = installingRuntime ? "下载 WebView2 运行时" : "重新连接";
         action.Visible = true;

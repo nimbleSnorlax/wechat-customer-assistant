@@ -50,7 +50,7 @@ internal static class Setup
         catch (Exception error)
         {
             var failure = SetupFailure.Record(null, error);
-            if (!verify) MessageBox.Show(failure.Summary, "微信助手安装失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!verify) RoundedWindow.ShowMessage("微信助手安装失败", failure.Summary);
             return 1;
         }
     }
@@ -126,7 +126,7 @@ internal static class Setup
             if (installed)
             {
                 Report(progress, "正在检查已安装版本…");
-                StageUpgrade(target);
+                StageUpgrade(target, progress);
             }
             else Install(target, lease, progress);
             if (!File.Exists(Path.Combine(target, LauncherName)))
@@ -313,7 +313,7 @@ internal static class Setup
         }
     }
 
-    private static void StageUpgrade(string target)
+    private static void StageUpgrade(string target, IProgress<SetupProgress> progress)
     {
         var update = Path.Combine(target, ".run", "update");
         var releases = Path.Combine(update, "releases");
@@ -340,7 +340,14 @@ internal static class Setup
                 if (Version.TryParse(match.Groups[1].Value, out recorded) && recorded > installed)
                     installed = recorded;
             }
-            if (candidate <= installed) return;
+            if (candidate < installed) return;
+            var launcher = zip.GetEntry(LauncherName);
+            if (launcher == null) throw new IOException("安装包缺少启动程序。");
+            if (candidate == installed)
+            {
+                RefreshLauncher(target, launcher, progress);
+                return;
+            }
             string id = Guid.NewGuid().ToString("N");
             string folder = number + "-" + id.Substring(0, 12) + "-" + id.Substring(12, 8);
             var stage = Path.Combine(releases, folder);
@@ -350,6 +357,7 @@ internal static class Setup
                 string path = Path.Combine(stage, name);
                 RunInstallStep("解包升级文件", path, () => zip.GetEntry(name).ExtractToFile(path, true));
             }
+            RefreshLauncher(target, launcher, progress);
             string receipt = pending + "." + id;
             try
             {
@@ -362,6 +370,16 @@ internal static class Setup
             }
             finally { DeleteTemporary(receipt); }
         }
+    }
+
+    private static void RefreshLauncher(string target, ZipArchiveEntry launcher, IProgress<SetupProgress> progress)
+    {
+        string temporary = Path.Combine(target, ".setup-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            ExtractInstallFile(launcher, InstallPath(target, launcher), temporary, resume: true, progress: progress);
+        }
+        finally { DeleteTemporary(temporary); }
     }
 
     private static void CreateShortcut(string start)
