@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,6 +13,7 @@ using FlaUI.Core.Input;
 using WeAutoCommon.Enums;
 using WeAutoCommon.Models;
 using WeChatAuto.Components;
+using WeChatAuto.Exceptions;
 using WeChatAuto.Models;
 using WeChatAuto.Options;
 using WeChatAuto.Services;
@@ -50,7 +52,10 @@ internal static class GroupWorker
     {
         var token = Environment.GetEnvironmentVariable("WECHAT_GROUP_WORKER_TOKEN");
         if (string.IsNullOrWhiteSpace(token) || port is < 1 or > 65535) return 1;
-        using var api = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+        using var api = new HttpClient(new SocketsHttpHandler
+        {
+            UseProxy = false, AllowAutoRedirect = false, ConnectTimeout = TimeSpan.FromSeconds(4)
+        })
         {
             BaseAddress = new Uri($"http://127.0.0.1:{port}/api/group-worker/"),
             Timeout = TimeSpan.FromSeconds(85)
@@ -61,13 +66,8 @@ internal static class GroupWorker
         var stage = "read-config";
         try
         {
-            config = await ReadWorkerState<Config>(api, "config", stopping.Token);
-            if (config is not { Ready: true } || config.BackgroundReceive != background) return 0;
             if (background)
-            {
-                stage = "background-receive";
-                return await RunBackground(api, config, stopping.Token, step => stage = step);
-            }
+                return await RunBackground(api, stopping.Token, step => stage = step);
             stage = "resolve-config";
             config = await api.GetFromJsonAsync<Config>("config?resolve=1");
             if (config is null || !config.Ready || config.BackgroundReceive) return 0;
@@ -219,9 +219,10 @@ internal static class GroupWorker
         }
     }
 
-    private static async Task<int> RunBackground(HttpClient api, Config config, CancellationToken stopping,
+    private static async Task<int> RunBackground(HttpClient api, CancellationToken stopping,
         Action<string> setStage)
     {
+        Config? config = null;
         var stage = "read-config";
         void ReportStage(string value)
         {
@@ -234,22 +235,30 @@ internal static class GroupWorker
             {
                 ReportStage("read-config");
                 var current = await ReadWorkerState<Config>(api, "config", stopping);
-                if (current is not { Ready: true } || current.Revision != config.Revision)
+                if (current is not { Ready: true, BackgroundReceive: true }
+                    || config is not null && current.Revision != config.Revision)
                     break;
+                config = current;
                 if (current.ConnectionChecking)
                     await SetStates(api, config, "wechat_checking");
                 else if (await ProcessBackgroundMessage(api, current, stopping, ReportStage))
                     continue;
             }
+            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Forbidden)
+            {
+                // Rebinding the signed-in account invalidates this worker's loopback token.
+                TraceWorkerError(stage, error);
+                return 0;
+            }
             catch (Exception error) when (WorkbenchInterrupted(error, stopping))
             {
                 TraceWorkerError(stage, error);
-                try { await SetStates(api, config, "receive_retrying"); }
+                try { if (config is not null) await SetStates(api, config, "receive_retrying"); }
                 catch (Exception statusError) when (WorkbenchInterrupted(statusError, stopping)) { }
             }
             await Task.Delay(BackgroundPollInterval, stopping);
         }
-        await SetStates(api, config, "stopped");
+        if (config is not null) await SetStates(api, config, "stopped");
         return 0;
     }
 
@@ -270,17 +279,17 @@ internal static class GroupWorker
             await SetStates(api, config, "wechat_checking");
             return false;
         }
-        if (!WeChatWindows.IsForeground(wechatProcess))
+        if (!WeChatWindows.IsMainForeground(wechatProcess, config.WeChatWindowHandle))
         {
             using var response = await SendJson(api, "background-focus",
                 new { incoming.CustomerId, incoming.EventId, incoming.ResumeReply, config.Revision }, stopping);
             response.EnsureSuccessStatusCode();
             var decision = await response.Content.ReadFromJsonAsync<FocusDecision>(cancellationToken: stopping);
-            if (decision?.Allowed == true && !WeChatWindows.IsForeground(wechatProcess)
-                && !WeChatWindows.TryFocusLoggedIn(wechatProcess, config.WeChatWindowHandle))
+            if (decision?.Allowed == true && !WeChatWindows.IsMainForeground(wechatProcess, config.WeChatWindowHandle)
+                && !WeChatWindows.TryFocusLoggedIn(wechatProcess, config.WeChatWindowHandle, waitForIdle: true))
                 TraceWorker("Could not bring WeChat to the foreground; keeping the message pending.");
         }
-        if (!WeChatWindows.IsForeground(wechatProcess))
+        if (!WeChatWindows.IsMainForeground(wechatProcess, config.WeChatWindowHandle))
         {
             if (config.ReplyReady)
                 await Post(api, "state", new { kind = "reply", state = incoming.ReplyCustomerId is null
@@ -309,7 +318,7 @@ internal static class GroupWorker
         }
         if (resolved is not { Ready: true, BackgroundReceive: true, ConnectionChecking: false }
             || resolved.Revision != config.Revision || resolved.WeChatProcessId != wechatProcess
-            || !WeChatWindows.IsForeground(wechatProcess))
+            || !WeChatWindows.IsMainForeground(wechatProcess, resolved.WeChatWindowHandle))
             return false;
         var groupId = incoming.GroupCustomerId;
         var replyId = incoming.ReplyCustomerId ?? (groupId is null ? incoming.CustomerId : null);
@@ -332,7 +341,7 @@ internal static class GroupWorker
                 await SetStates(api, config, "wechat_checking");
                 return false;
             }
-            using var session = BridgeSession.Open(wechatProcess);
+            using var session = BridgeSession.Open(wechatProcess, resolved.OwnerAlias);
             if (!string.Equals(session.Client.Alias, resolved.OwnerAlias, StringComparison.OrdinalIgnoreCase))
             {
                 TraceWorker("The local history account and current WeChat account do not match.");
@@ -381,12 +390,15 @@ internal static class GroupWorker
     }
 
     private static bool WorkbenchInterrupted(Exception error, CancellationToken stopping) =>
-        !stopping.IsCancellationRequested && (error is IOException or OperationCanceledException { InnerException: TimeoutException }
-            || error is HttpRequestException http && (http.StatusCode is null or HttpStatusCode.Conflict
-                || (int)http.StatusCode.GetValueOrDefault() >= 500));
+        !stopping.IsCancellationRequested && (TransportInterrupted(error) || error is HttpRequestException http
+            && (http.StatusCode == HttpStatusCode.Conflict || (int)http.StatusCode.GetValueOrDefault() >= 500));
+
+    private static bool TransportInterrupted(Exception error) => error is IOException
+        or HttpRequestException { StatusCode: null } or OperationCanceledException { InnerException: TimeoutException };
 
     private static bool DesktopInterrupted(Exception error, CancellationToken stopping) =>
-        error is FlaUIException or COMException or InvalidOperationException
+        error is FlaUIException or COMException or InvalidOperationException or WechatNotSupportUITreeException
+            or WechatClientNotExistException or WechatNotOpenedException
         || !stopping.IsCancellationRequested && error is OperationCanceledException and not { InnerException: TimeoutException };
 
     private static async Task<FriendInfo> VerifyContact(WeChatClient client, Contact expected)
@@ -409,9 +421,7 @@ internal static class GroupWorker
         {
             return await api.GetFromJsonAsync<T>(path, stopping);
         }
-        catch (Exception error) when (!stopping.IsCancellationRequested &&
-            error is HttpRequestException { StatusCode: null } or IOException or
-                OperationCanceledException { InnerException: TimeoutException })
+        catch (Exception error) when (!stopping.IsCancellationRequested && TransportInterrupted(error))
         {
             TraceWorker("Local workbench read interrupted; retrying.");
             await Task.Delay(TimeSpan.FromSeconds(1), stopping);
@@ -429,8 +439,18 @@ internal static class GroupWorker
 
     private static async Task Post(HttpClient api, string path, object data)
     {
-        using var response = await SendJson(api, path, data);
-        response.EnsureSuccessStatusCode();
+        try
+        {
+            using var response = await SendJson(api, path, data);
+            response.EnsureSuccessStatusCode();
+        }
+        catch (Exception error) when (path is "state" or "background-ack" && TransportInterrupted(error))
+        {
+            TraceWorkerError(path, error);
+            await Task.Delay(TimeSpan.FromSeconds(1));
+            using var response = await SendJson(api, path, data);
+            response.EnsureSuccessStatusCode();
+        }
     }
 
     private static async Task<HttpResponseMessage> SendJson(HttpClient api, string path, object data,
@@ -442,18 +462,24 @@ internal static class GroupWorker
 
     private static async Task SetStates(HttpClient api, Config config, string state)
     {
-        if (config.ReplyReady) await Post(api, "state", new { kind = "reply", state });
-        if (config.GroupReady) await Post(api, "state", new { kind = "group", state });
+        if (config.ReplyReady && config.GroupReady)
+            await Post(api, "state", new { kinds = new[] { "reply", "group" }, state });
+        else if (config.ReplyReady || config.GroupReady)
+            await Post(api, "state", new { kind = config.ReplyReady ? "reply" : "group", state });
     }
 
     private static async Task<List<SimpleMessageBubble>> ReadLatest(WeChatClient client, string who, int count = ContextMessages)
     {
-        await BridgeSession.EnsureConversationList(client);
-        return await client.PullMessages(who, count, IsIncludeSystemMessage: false, options: new PullMessagesOptions
+        if (await client.GetOnlyTitle() != who)
+            await BridgeSession.EnsureConversationList(client);
+        var messages = await client.PullMessages(who, count, IsIncludeSystemMessage: false, options: new PullMessagesOptions
         {
             FetchImage = false, FetchAttachment = false, FetchVideo = false, ReadWhilePaused = true,
             BottomRetryNumber = 2, usingMessageCacheFill = false,
         });
+        if (messages.Count == 0)
+            throw new InvalidOperationException("WeChat did not expose the latest chat message.");
+        return messages;
     }
 
     private static string MessageFingerprint(string account, string contact, SimpleMessageBubble message)
@@ -497,8 +523,10 @@ internal static class GroupWorker
     {
         var frame = new System.Diagnostics.StackTrace(error).GetFrame(0)?.GetMethod();
         var method = frame?.Name == "MoveNext" ? frame.DeclaringType?.Name : frame?.Name;
-        var status = error is HttpRequestException { StatusCode: { } code } ? $" HTTP {(int)code}" : "";
-        TraceWorker($"{stage}: {error.GetType().Name}{status} ({method})");
+        var status = error is HttpRequestException http
+            ? http.StatusCode is { } code ? $" HTTP {(int)code}" : $" {http.HttpRequestError}" : "";
+        var socket = error.GetBaseException() is SocketException inner ? $" {inner.SocketErrorCode}" : "";
+        TraceWorker($"{stage}: {error.GetType().Name}{status}{socket} ({method})");
     }
     private static Task Result(HttpClient api, Plan plan, string state, string[]? members = null, string? actualGroupName = null) =>
         Post(api, "result", new { plan.Id, state, members, actualGroupName, completedAt = DateTimeOffset.Now.ToString("O") });
@@ -547,7 +575,7 @@ internal static class GroupWorker
         if (config.BackgroundReceive && !await StillCurrent(api, config.Revision, stopping))
             return false;
         if (wechatProcess is int processId && !WeChatWindows.IsForeground(processId)
-            && !WeChatWindows.TryFocusLoggedIn(processId, config.WeChatWindowHandle))
+            && !WeChatWindows.TryFocusLoggedIn(processId, config.WeChatWindowHandle, waitForIdle: true))
         {
             await Post(api, "state", new { kind = "reply", state = "reply_pending" });
             return false;

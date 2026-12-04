@@ -19,7 +19,7 @@ internal sealed class BridgeSession : IDisposable
         Client = client;
     }
 
-    internal static BridgeSession Open(int? processId = null)
+    internal static BridgeSession Open(int? processId = null, string? expectedAlias = null)
     {
         var selected = processId ?? WeChatWindows.LoggedInProcess()
             ?? throw new InvalidOperationException("Open one authenticated WeChat client.");
@@ -35,7 +35,7 @@ internal sealed class BridgeSession : IDisposable
         try
         {
             var factory = services.GetRequiredService<WeChatClientFactory>();
-            return new BridgeSession(services, factory.ConnectMainWindow(selected));
+            return new BridgeSession(services, factory.ConnectMainWindow(selected, expectedAlias));
         }
         catch
         {
@@ -46,9 +46,13 @@ internal sealed class BridgeSession : IDisposable
 
     internal static async Task<FriendInfo?> FindContact(WeChatClient client, string name)
     {
-        await EnsureConversationList(client);
-        if (!await client.SearchFriend(name)) return null;
         var header = await client.GetTitle();
+        if (header.Title != name || header.HeaderType is not (ChatType.好友 or ChatType.企业微信))
+        {
+            await EnsureConversationList(client);
+            if (!await client.SearchFriend(name)) return null;
+            header = await client.GetTitle();
+        }
         if (header.HeaderType is not (ChatType.好友 or ChatType.企业微信) || header.Title != name)
             return null;
         return await client.MessageMonitor.ReadCurrentFriendInfo(header);

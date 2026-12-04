@@ -399,7 +399,10 @@ def read_automation_status():
 
 
 def report_automation_status(value):
-    kind = operation_kind(value.get("kind"))
+    kinds = value.get("kinds") if "kinds" in value else [value.get("kind")]
+    if not isinstance(kinds, list) or not 1 <= len(kinds) <= 2:
+        raise AppError("自动化状态无效。")
+    kinds = [operation_kind(kind) for kind in kinds]
     state = value.get("state")
     if state not in ("starting", "running", "paused", "background", "reply_pending", "receive_retrying", "wechat_checking",
                      "contact_retrying",
@@ -407,8 +410,10 @@ def report_automation_status(value):
                      "component_missing", "error"):
         raise AppError("自动化状态无效。")
     with AUTOMATION_LOCK:
-        AUTOMATION_STATUS[kind] = (state, time.monotonic())
-    return {"kind": kind, "state": state}
+        stamp = time.monotonic()
+        for kind in kinds:
+            AUTOMATION_STATUS[kind] = (state, stamp)
+    return {"kinds": kinds, "state": state} if "kinds" in value else {"kind": kinds[0], "state": state}
 
 
 def operation_records(kind, before):
@@ -4804,6 +4809,7 @@ def check_for_update(force=False):
 
 class WorkbenchServer(ThreadingHTTPServer):
     daemon_threads = False
+    request_queue_size = 64
     update_requested = False
     update_progress = {"stage": "idle"}
 

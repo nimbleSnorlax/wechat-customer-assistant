@@ -96,7 +96,25 @@ internal static class WeChatWindows
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr window);
 
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint source, uint target, bool attach);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInput { internal uint Size, Time; }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInput info);
+
     internal static bool IsForeground() => IsForeground(null);
+
+    internal static bool IsMainForeground(int processId, long? windowHandle) =>
+        IsForeground(processId) && (windowHandle is not > 0 || GetForegroundWindow() == new IntPtr(windowHandle.Value));
 
     internal static bool IsForeground(int? expectedProcess)
     {
@@ -198,13 +216,18 @@ internal static class WeChatWindows
         window.Focus();
     }
 
-    internal static bool TryFocusLoggedIn(int processId, long? confirmedWindow = null)
+    internal static bool TryFocusLoggedIn(int processId, long? confirmedWindow = null, bool waitForIdle = false)
     {
         try
         {
             using var process = Process.GetProcessById(processId);
             if (!IsClientName(process.ProcessName))
                 return false;
+            var input = new LastInput { Size = (uint)Marshal.SizeOf<LastInput>() };
+            if (waitForIdle && (!GetLastInputInfo(ref input) || unchecked((uint)Environment.TickCount - input.Time) < 1500))
+                return false;
+            var inputAtStart = input.Time;
+            bool InputUnchanged() => !waitForIdle || GetLastInputInfo(ref input) && input.Time == inputAtStart;
             using var automation = new UIA3Automation();
             var preferred = new IntPtr(confirmedWindow ?? 0);
             if (preferred == IntPtr.Zero || GetWindowThreadProcessId(preferred, out var owner) == 0 || owner != processId)
@@ -212,7 +235,8 @@ internal static class WeChatWindows
             var window = WeChatAction.FindSignedInWindow(automation, processId, preferred)?.AsWindow();
             const int restoreWindow = 9;
             if (window is null && confirmedWindow == preferred.ToInt64() && preferred != IntPtr.Zero
-                && WeChatAction.FindMainHwnd(processId) == preferred && (IsIconic(preferred) || !IsWindowVisible(preferred)))
+                && WeChatAction.FindMainHwnd(processId) == preferred && (IsIconic(preferred) || !IsWindowVisible(preferred))
+                && InputUnchanged())
             {
                 // A minimized main window can hide its signed-in navigation from UI Automation.
                 ShowWindowAsync(preferred, restoreWindow);
@@ -225,14 +249,35 @@ internal static class WeChatWindows
             if (window is null)
                 return false;
             var handle = window.Properties.NativeWindowHandle.Value;
+            if (!InputUnchanged()) return false;
             if (IsIconic(handle) || !IsWindowVisible(handle))
                 ShowWindowAsync(handle, restoreWindow);
             SetForegroundWindow(handle);
             if (WaitForForeground(handle)) return true;
-            Focus(window);
+            if (waitForIdle && InputUnchanged() && AttachForForeground(handle) && WaitForForeground(handle)) return true;
+            if (InputUnchanged()) Focus(window);
             return WaitForForeground(handle);
         }
         catch (Exception) { return false; }
+    }
+
+    private static bool AttachForForeground(IntPtr window)
+    {
+        var current = GetCurrentThreadId();
+        var foreground = GetWindowThreadProcessId(GetForegroundWindow(), out _);
+        var target = GetWindowThreadProcessId(window, out _);
+        var attachedForeground = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
+        var attachedTarget = target != 0 && target != current && target != foreground && AttachThreadInput(current, target, true);
+        try
+        {
+            BringWindowToTop(window);
+            return SetForegroundWindow(window) || GetForegroundWindow() == window;
+        }
+        finally
+        {
+            if (attachedTarget) AttachThreadInput(current, target, false);
+            if (attachedForeground) AttachThreadInput(current, foreground, false);
+        }
     }
 
     private static bool WaitForForeground(IntPtr window)

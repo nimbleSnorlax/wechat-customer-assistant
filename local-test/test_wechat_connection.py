@@ -37,6 +37,16 @@ class WeChatConnectionTests(unittest.TestCase):
         self.assertEqual(server.GROUP_WORKER_TOKEN, "fixture-token")
         self.worker_setup.assert_not_called()
 
+    def test_shared_worker_heartbeat_is_reported_together(self):
+        request = {"kinds": ["reply", "group"], "state": "wechat_checking"}
+        self.assertEqual(server.report_automation_status(request), request)
+        self.assertEqual(server.AUTOMATION_STATUS["reply"], server.AUTOMATION_STATUS["group"])
+        with self.assertRaises(server.AppError):
+            server.report_automation_status({"kinds": ["reply", "invalid"], "state": "error"})
+        self.assertEqual(server.read_automation_status(), {
+            "paused": False, "reply": "wechat_checking", "group": "wechat_checking",
+        })
+
     def test_same_hidden_window_preserves_connection_over_multiple_checks(self):
         hidden = {"windows": 0, "clientProcessIds": [41],
                   "inactiveMainWindows": [{"processId": 41, "windowHandle": 82}]}

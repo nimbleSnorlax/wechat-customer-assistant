@@ -432,7 +432,7 @@ index 66e13c8..0415b11 100644
          }
  
 diff --git a/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.open.cs b/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.open.cs
-index 387c63d..e08f40e 100644
+index 387c63d..4ccbd53 100644
 --- a/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.open.cs
 +++ b/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.open.cs
 @@ -53,6 +53,7 @@ namespace WeChatAuto.Components
@@ -618,7 +618,7 @@ index 387c63d..e08f40e 100644
                      }
                      var normalMessage = _GetNormalMessageCore__(nickName, item, title, automation, ref date, options, root, win);
                      if (normalMessage != null)
-@@ -1470,19 +1486,28 @@ namespace WeChatAuto.Components
+@@ -1470,48 +1486,64 @@ namespace WeChatAuto.Components
          /// <param name="token"></param>
          /// <param name="headerInfo"></param>
          internal void _FetchFriendInfo(UIA3Automation automation, CancellationToken token, HeaderInfo headerInfo)
@@ -648,20 +648,71 @@ index 387c63d..e08f40e 100644
 +                TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
              if (!buttonRetry.Success)
 -                return;
+-            var button = buttonRetry.Result; //点击侧边栏按钮.
+-            var point = button.BoundingRectangle.Center();
+-            var point1 = point.Confusion(5, 3);
+-            Mouse.Position = point1;
+-            RandomWait.Wait(100, 300);
+-            point1 = point.Confusion(5, 3);
+-            SupperMouseKey.MoveTo(point1);
+-            RandomWait.Wait(200, 800);
+-            SupperMouseKey.LeftClick();
+-            //点击后找到右边侧图标
 +                return null;
-             var button = buttonRetry.Result; //点击侧边栏按钮.
-             var point = button.BoundingRectangle.Center();
-             var point1 = point.Confusion(5, 3);
-@@ -1496,7 +1521,7 @@ namespace WeChatAuto.Components
              path = "/Group/Custom/Group/Group/Group/Custom/Custom/Custom/Group/Custom/Custom/Group/Group[2]/Group[2]/Group/Group/Group/Group[1]/Button[1]";
-             buttonRetry = Retry.WhileNull(() => this._Client.MainWindow.FindFirstByXPath(path), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
-             if (!buttonRetry.Success)
+-            buttonRetry = Retry.WhileNull(() => this._Client.MainWindow.FindFirstByXPath(path), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
+-            if (!buttonRetry.Success)
 -                return;
++            AutomationElement FindMemberAvatar()
++            {
++                var main = _Client.MainWindow;
++                var legacy = main.FindFirstByXPath(path)?.FindFirstChild(cf => cf.ByControlType(ControlType.Button)
++                    .And(cf.ByClassName("mmui::ContactHeadView")));
++                if (legacy != null && !legacy.Properties.IsOffscreen.ValueOrDefault) return legacy;
++                var add = main.FindFirstDescendant(cf => cf.ByAutomationId("single_chat_member_add")
++                    .And(cf.ByClassName("mmui::ChatMemberActionView")));
++                if (add == null || add.Properties.IsOffscreen.ValueOrDefault) return null;
++                var container = add.GetParent();
++                for (var depth = 0; container != null && !container.Equals(main) && depth < 3;
++                    depth++, container = container.GetParent())
++                {
++                    var matches = container.FindAllDescendants(cf => cf.ByControlType(ControlType.Button)
++                        .And(cf.ByClassName("mmui::ContactHeadView")))
++                        .Where(item => !item.Properties.IsOffscreen.ValueOrDefault).Take(2).ToArray();
++                    if (matches.Length != 0) return matches.Length == 1 ? matches[0] : null;
++                }
 +                return null;
++            }
++            var button = FindMemberAvatar();
++            if (button == null)
++            {
++                SupperMouseKey.CheckDesktopInput();
++                buttonRetry.Result.Click();
++                button = Retry.WhileNull(FindMemberAvatar, TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(150)).Result;
++            }
++            if (button == null) return null;
              token.ThrowIfCancellationRequested();
-             button = buttonRetry.Result;
-             button = button.FindFirstChild(cf => cf.ByControlType(ControlType.Button).And(cf.ByClassName("mmui::ContactHeadView")));
-@@ -1527,6 +1552,7 @@ namespace WeChatAuto.Components
+-            button = buttonRetry.Result;
+-            button = button.FindFirstChild(cf => cf.ByControlType(ControlType.Button).And(cf.ByClassName("mmui::ContactHeadView")));
+-            point = button.BoundingRectangle.Center();
+-            point1 = point.Confusion(5, 5);
+-            Mouse.Position = point1;
+-            RandomWait.Wait(100, 300);
+-            point1 = point.Confusion(5, 3);
+-            SupperMouseKey.MoveTo(point1);
+-            RandomWait.Wait(200, 800);
+-            SupperMouseKey.LeftClick();
++            SupperMouseKey.CheckDesktopInput();
++            button.Click();
+             token.ThrowIfCancellationRequested();
+ 
+             //获取信息
+-            FriendInfo friendInfo = GetFriendInfoCore(automation);
++            FriendInfo friendInfo = GetFriendInfoCore(automation, captureAvatar: !refresh);
+             if (friendInfo != null)
+             {
+                 this._Client.AddOrUpdateFriendFromCache(friendInfo);
+@@ -1527,32 +1559,41 @@ namespace WeChatAuto.Components
                  this._Client.ChatContent.Sender.FocuseSenderCore(automation);  //获取完信息后把焦点切回消息输入框
                  RandomWait.Wait(100, 300);
              }
@@ -669,8 +720,13 @@ index 387c63d..e08f40e 100644
          }
  
          /// <summary>
-@@ -1537,22 +1563,30 @@ namespace WeChatAuto.Components
-         internal FriendInfo GetFriendInfoCore(UIA3Automation automation)
+         /// 单纯获取好友信息
+         /// </summary>
+         /// <param name="automation"></param>
++        /// <param name="captureAvatar">Whether the caller needs a local avatar image.</param>
+         /// <returns></returns>
+-        internal FriendInfo GetFriendInfoCore(UIA3Automation automation)
++        internal FriendInfo GetFriendInfoCore(UIA3Automation automation, bool captureAvatar = true)
          {
              FriendInfo friendInfo = new FriendInfo();
 -            var winRetry = Retry.WhileNull(() => automation.GetDesktop().FindFirstChild(cf => cf.ByName("Weixin").And(cf.ByClassName("mmui::ProfileUniquePop").And(cf.ByProcessId(this._Client.MainWindow.Properties.ProcessId)))), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
@@ -685,20 +741,24 @@ index 387c63d..e08f40e 100644
              var win = winRetry.Result.AsWindow();
 -            var path = "/Group/Group/Group/Group/Group/Group/Group/Text[@Name='微信号：'][@AutomationId='right_v_view.user_info_center_view.basic_line_view.basic_line.key_text']";
 -            var textRetry = Retry.WhileNull(() => win.FindFirstByXPath(path), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
-+            var textRetry = Retry.WhileNull(() => win.FindAllDescendants(cf => cf.ByControlType(ControlType.Text)
-+                .And(cf.ByAutomationId("right_v_view.user_info_center_view.basic_line_view.basic_line.key_text")))
-+                .FirstOrDefault(field => WeChatAction.IsAccountIdLabel(field.Name)), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
-             if (!textRetry.Success)
+-            if (!textRetry.Success)
++            friendInfo.WxId = Retry.WhileNull(() => WeChatAction.ReadProfileAccountId(win),
++                TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200)).Result;
++            if (friendInfo.WxId == null)
++            {
++                win.Close();
                  return null;
-             //微信号
-             var text = textRetry.Result.GetSibling(1);
-             friendInfo.WxId = text.Name;
+-            //微信号
+-            var text = textRetry.Result.GetSibling(1);
+-            friendInfo.WxId = text.Name;
++            }
              //名称、昵称、备注
 -            path = "/Group/Group/Group/Group/Group/Group/Text[@AutomationId='right_v_view.nickname_button_view.display_name_text']";
-+            var path = "/Group/Group/Group/Group/Group/Group/Text[@AutomationId='right_v_view.nickname_button_view.display_name_text']";
-             text = win.FindFirstByXPath(path);
+-            text = win.FindFirstByXPath(path);
 -            friendInfo.NickName = text.Name;
 -            friendInfo.MemoName = text.Name;
++            var path = "/Group/Group/Group/Group/Group/Group/Text[@AutomationId='right_v_view.nickname_button_view.display_name_text']";
++            var text = win.FindFirstByXPath(path);
 +            text ??= win.FindFirstDescendant(cf => cf.ByControlType(ControlType.Text)
 +                .And(cf.ByAutomationId("right_v_view.nickname_button_view.display_name_text")));
 +            friendInfo.NickName = text?.Name ?? "";
@@ -706,7 +766,7 @@ index 387c63d..e08f40e 100644
              //昵称
              path = "/Group/Group/Group/Group/Group/Group/Group/Text[@Name='昵称：'][@AutomationId='right_v_view.user_info_center_view.basic_line_view.basic_line.key_text']";
              text = win.FindFirstByXPath(path)?.GetSibling(1);
-@@ -1584,11 +1618,19 @@ namespace WeChatAuto.Components
+@@ -1584,17 +1625,28 @@ namespace WeChatAuto.Components
              //来源与添加时间略掉，因为没啥意义.
              //标签
              path = "/Group/Group/Group/Group/Group/Group/Group/Group/Group/Group/Group/Group/Group/Group/Button/Group/Group/Text[@AutomationId='content_v_view.ProfileResizeVBoxView.detail_scroll_view.gradient_mask_stacked_view.default_scroll_area.qt_scrollarea_viewport.detail_content_host.detail_center_v_view.detail_derived_content_view.section_shell.main_line_v_view.tag_line.value_normal_view.content_view.value_reader_view.value_reader_'][@ClassName='mmui::ProfileTextView']";
@@ -716,19 +776,31 @@ index 387c63d..e08f40e 100644
 +                    (element.AutomationId ?? "").Contains(".tag_line.value_normal_view."));
              if (text != null)
              {
-                 string[] tags = text.Name.Split(',', StringSplitOptions.RemoveEmptyEntries);
+-                string[] tags = text.Name.Split(',', StringSplitOptions.RemoveEmptyEntries);
++                string[] tags = text.Name.Split(new[] { ',', '，' }, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
                  friendInfo.Lable = tags.ToList();
 +                friendInfo.LabelsRead = true;
 +            }
 +            else
 +            {
-+                var emptyLabels = win.FindFirstDescendant(cf => cf.ByName("点击编辑标签"));
++                var emptyLabels = win.FindFirstDescendant(cf => cf.ByName("点击编辑标签").Or(cf.ByName("點擊編輯標籤"))
++                    .Or(cf.ByName("Click to edit tags")).Or(cf.ByName("Edit tags")));
 +                friendInfo.LabelsRead = emptyLabels != null;
              }
              path = "/Group/Group/Group/Group/Group/Button[@AutomationId='head_image_v_view.head_view_'][@ClassName='mmui::ContactHeadView']";
-             var button = win.FindFirstByXPath(path);
+-            var button = win.FindFirstByXPath(path);
++            var button = captureAvatar ? win.FindFirstByXPath(path) : null;
+             if (button != null)
+             {
+-                path = Path.Combine(AppContext.BaseDirectory, "Avator", $"{friendInfo.WxId}.png");
++                var directory = Path.Combine(AppContext.BaseDirectory, "Avator");
++                Directory.CreateDirectory(directory);
++                path = Path.Combine(directory, $"{friendInfo.WxId}.png");
+                 button.CaptureToFile(path);
+                 friendInfo.AvatarPath = path;
+             }
 diff --git a/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.pull.cs b/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.pull.cs
-index 60e0fa4..20c7c24 100644
+index 60e0fa4..25dce56 100644
 --- a/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.pull.cs
 +++ b/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.pull.cs
 @@ -1,4 +1,4 @@
@@ -746,7 +818,7 @@ index 60e0fa4..20c7c24 100644
                  {
                      //设置了暂停.
                      return result;
-@@ -89,8 +89,11 @@ namespace WeChatAuto.Components
+@@ -89,10 +89,12 @@ namespace WeChatAuto.Components
                  if (options == null)
                      options = new PullMessagesOptions();
                  //首先定位who
@@ -754,12 +826,15 @@ index 60e0fa4..20c7c24 100644
 +                if (!this._Client.Conversations.SearchWhoCore(automation, who))
 +                    return result;
                  var title = this._Client.ChatContent.ChatHeader.GetTitleCore(automation);
+-                var path = UITreeGlobal.MessageRootPath;
+-                var rootRetry = Retry.WhileNull(() => this._Client.MainWindow.FindFirstByXPath(path), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
 +                if (title.Title != who)
 +                    return result;
-                 var path = UITreeGlobal.MessageRootPath;
-                 var rootRetry = Retry.WhileNull(() => this._Client.MainWindow.FindFirstByXPath(path), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
++                var rootRetry = Retry.WhileNull(FindChatMessages, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
                  if (rootRetry.Success)
-@@ -408,18 +411,8 @@ namespace WeChatAuto.Components
+                 {
+                     var token = messageGlobalCts.Token;
+@@ -408,18 +410,8 @@ namespace WeChatAuto.Components
              var willProcessList = root.Items.Where(u => exceptList.Contains(u.Properties.RuntimeId.ToUniqueString())).ToList();
              willProcessList.Reverse(); //从下面的开始处理
  
@@ -780,7 +855,7 @@ index 60e0fa4..20c7c24 100644
              DateTime date = default;
              foreach (var item in willProcessList)
              {
-@@ -443,12 +436,16 @@ namespace WeChatAuto.Components
+@@ -443,12 +435,16 @@ namespace WeChatAuto.Components
                  if (!IsSystemMessage(item, ref date))
                  {
                      //非系统消息.
@@ -801,7 +876,7 @@ index 60e0fa4..20c7c24 100644
                      }
                      var normalMessage = _GetNormalMessageCore__(nickName, item, title, automation, ref date, options, root, this._Client.MainWindow);
                      if (normalMessage != null)
-@@ -1245,17 +1242,29 @@ namespace WeChatAuto.Components
+@@ -1245,17 +1241,29 @@ namespace WeChatAuto.Components
          //根据鹰嘴做图像模式匹配得到消息的方向
          private string __GetMessageDirectionCore__(Mat leftImage, Mat rightImage, Mat oriImage, AutomationElement item, HeaderInfo title, Window win)
          {
@@ -1179,7 +1254,7 @@ index 782d005..544a1e1 100644
          /// 修改群名，适用于自有群群名修改
          /// </summary>
 diff --git a/WeChatAuto4_X/WeChatAuto/Components/WeChatClientFactory.cs b/WeChatAuto4_X/WeChatAuto/Components/WeChatClientFactory.cs
-index 339e0ac..303deb7 100644
+index 339e0ac..2b5fadd 100644
 --- a/WeChatAuto4_X/WeChatAuto/Components/WeChatClientFactory.cs
 +++ b/WeChatAuto4_X/WeChatAuto/Components/WeChatClientFactory.cs
 @@ -14,6 +14,7 @@ using WeAutoCommon.Models;
@@ -1190,17 +1265,18 @@ index 339e0ac..303deb7 100644
  using System.Drawing;
  using WeChatAuto.Models;
  using System.IO;
-@@ -128,6 +129,20 @@ namespace WeChatAuto.Components
+@@ -128,6 +129,21 @@ namespace WeChatAuto.Components
              throw new WechatClientNotExistException($"微信客户端[{name}]不存在，请检查微信是否打开");
          }
  
 +        public WeChatClient ConnectMainWindow(int processId)
++            => ConnectMainWindow(processId, null);
++
++        public WeChatClient ConnectMainWindow(int processId, string expectedAlias)
 +        {
 +            return MainActionThreadInvoker.Run(automation =>
 +            {
-+                var (info, window) = __GetCurrentWxNickName(processId, automation);
-+                if (string.IsNullOrWhiteSpace(info.WxId) || string.IsNullOrWhiteSpace(info.NickName))
-+                    throw new InvalidOperationException("Could not verify the WeChat account in its profile.");
++                var (info, window) = ReadSignedInAccount(processId, automation, expectedAlias);
 +                var client = new WeChatClient(processId, _serviceProvider, this, window, MainActionThreadInvoker, info, 1, monitorEvent);
 +                _wxClientList.Add(info.NickName, client);
 +                _IsInit = true;
@@ -1211,76 +1287,194 @@ index 339e0ac..303deb7 100644
          /// <summary>
          /// 获取微信客户端列表
          /// 微信客户端请参见<see cref="WeChatClient"/>
-@@ -466,38 +481,46 @@ namespace WeChatAuto.Components
+@@ -466,63 +482,7 @@ namespace WeChatAuto.Components
          {
              try
              {
 -                var desktop = automation.GetDesktop();
 -                var windowRetry = Retry.WhileNull(() => desktop.FindFirstChild(cf => cf.ByControlType(ControlType.Window).And(cf.ByClassName("mmui::MainWindow")).And(cf.ByProcessId(processID))),
-+                using var process = System.Diagnostics.Process.GetProcessById(processID);
-+                var windowRetry = Retry.WhileNull(() => WeChatAction.FindSignedInWindow(automation, processID, process.MainWindowHandle),
-                                      timeout: TimeSpan.FromSeconds(5),
-                                      interval: TimeSpan.FromMilliseconds(200));
-                 if (windowRetry.Success)
-                 {
-                     var wxTempwindow = windowRetry.Result.AsWindow();
-+                    var mainHandle = wxTempwindow.Properties.NativeWindowHandle.Value;
-                     RandomWait.Wait(300, 600);
-                     OwerInfo info = new OwerInfo();
-+                    SupperMouseKey.CheckDesktopInput();
-                     wxTempwindow.Focus();
-                     RandomWait.Wait(300, 600);
+-                                     timeout: TimeSpan.FromSeconds(5),
+-                                     interval: TimeSpan.FromMilliseconds(200));
+-                if (windowRetry.Success)
+-                {
+-                    var wxTempwindow = windowRetry.Result.AsWindow();
+-                    RandomWait.Wait(300, 600);
+-                    OwerInfo info = new OwerInfo();
+-                    wxTempwindow.Focus();
+-                    RandomWait.Wait(300, 600);
 -                    var toolBar = wxTempwindow.FindFirstDescendant(cf => cf.ByAutomationId("MainView.main_tabbar").And(cf.ByName("导航")).And(cf.ByControlType(ControlType.ToolBar)));
 -                    var button = toolBar.FindFirstChild(cf => cf.ByName("微信").And(cf.ByClassName("mmui::XTabBarItem")).And(cf.ByControlType(ControlType.Button)));
-+                    var toolBar = WeChatAction.FindNavigationBar(wxTempwindow);
-+                    var button = WeChatAction.FindChatsTab(toolBar);
-+                    if (button == null)
-+                        throw new InvalidOperationException("WeChat chat tab not found.");
-                     var point1 = button.GetClickablePoint();
-                     var topInterval = (int)(WeAutomation.Config.AvatorToWeixinButtonOffsetY * DpiHelper.GetScaleForWindow(wxTempwindow.Properties.NativeWindowHandle));
-                     var point2 = new Point(point1.X, point1.Y - topInterval);
+-                    var point1 = button.GetClickablePoint();
+-                    var topInterval = (int)(WeAutomation.Config.AvatorToWeixinButtonOffsetY * DpiHelper.GetScaleForWindow(wxTempwindow.Properties.NativeWindowHandle));
+-                    var point2 = new Point(point1.X, point1.Y - topInterval);
 -                    Mouse.Position = point2;
 -                    Mouse.LeftClick();
-+                    SupperMouseKey.MoveTo(point2);
-+                    SupperMouseKey.LeftClick();
-                     RandomWait.Wait(300, 800);
+-                    RandomWait.Wait(300, 800);
 -                    var windowResult = Retry.WhileNull<AutomationElement>(() => desktop.FindFirstChild(cf => cf.ByName("Weixin").
 -                        And(cf.ByProcessId(wxTempwindow.Properties.ProcessId))),
-+                    var windowResult = Retry.WhileNull(() => WeChatAction.ListWindows(processID)
-+                        .Where(window => window.Visible && window.Hwnd != mainHandle)
-+                        .Select(window => automation.FromHandle(window.Hwnd))
-+                        .Where(window => window != null && (WeChatAction.IsClientWindowTitle(window.Properties.Name.ValueOrDefault)
-+                            || window.Properties.ClassName.ValueOrDefault == "mmui::ProfileUniquePop"))
-+                        .Select(window => window.FindFirstDescendant(cf => cf.ByAutomationId("head_image_v_view.head_view_")
-+                            .And(cf.ByControlType(ControlType.Button)).And(cf.ByProcessId(processID))))
-+                        .FirstOrDefault(avatar => avatar != null),
-                         timeout: TimeSpan.FromSeconds(2), interval: TimeSpan.FromMilliseconds(200));
-                     if (windowResult.Success)
-                     {
+-                        timeout: TimeSpan.FromSeconds(2), interval: TimeSpan.FromMilliseconds(200));
+-                    if (windowResult.Success)
+-                    {
 -                        var window = windowResult.Result.AsWindow();
 -                        window.DrawHighlightExt();
 -                        button = window.FindFirstDescendant(cf => cf.ByAutomationId("head_image_v_view.head_view_").And(cf.ByControlType(ControlType.Button))
 -                            .And(cf.ByProcessId(wxTempwindow.Properties.ProcessId)));
-+                        button = windowResult.Result;
-                         button?.DrawHighlightExt();
-                         if (button != null)
-                         {
+-                        button?.DrawHighlightExt();
+-                        if (button != null)
+-                        {
 -                            var wxid = button.GetParent().GetParent().FindFirstDescendant(cf => cf.ByName("微信号：").And(cf.ByControlType(ControlType.Text)));
-+                            var wxid = button.GetParent().GetParent().FindAllDescendants(cf => cf.ByControlType(ControlType.Text))
-+                                .FirstOrDefault(field => WeChatAction.IsAccountIdLabel(field.Name));
-                             if (wxid != null)
-                             {
-                                 wxid.DrawHighlightExt();
-@@ -516,6 +539,8 @@ namespace WeChatAuto.Components
-                                     info.AvatorPath = avatorPath;
-                                 }
-                             }
-+                            SupperMouseKey.CheckDesktopInput();
-+                            Keyboard.Type(VirtualKeyShort.ESC);
-                             RandomWait.Wait(50, 600);
-                         }
-                     }
-@@ -574,4 +599,4 @@ namespace WeChatAuto.Components
+-                            if (wxid != null)
+-                            {
+-                                wxid.DrawHighlightExt();
+-                                wxid = wxid.GetSibling(1);
+-                                if (wxid != null)
+-                                {
+-                                    info.WxId = wxid.Name.Trim();
+-                                    info.NickName = button.Name.Trim();
+-                                    var avatorPath = Path.Combine(AppContext.BaseDirectory, "Avator");
+-                                    if (!Directory.Exists(avatorPath))
+-                                    {
+-                                        Directory.CreateDirectory(avatorPath);
+-                                    }
+-                                    avatorPath = Path.Combine(avatorPath, $"{info.WxId}.png");
+-                                    button.CaptureToFile(avatorPath);
+-                                    info.AvatorPath = avatorPath;
+-                                }
+-                            }
+-                            RandomWait.Wait(50, 600);
+-                        }
+-                    }
+-                    return (info, wxTempwindow);
+-                }
+-
+-                throw new Exception("没有获取到窗口");
++                return ReadSignedInAccount(processID, automation, null, captureAvatar: true);
+             }
+             catch (Exception ex)
+             {
+@@ -531,6 +491,121 @@ namespace WeChatAuto.Components
+             }
+         }
+ 
++        private static (OwerInfo info, Window window) ReadSignedInAccount(int processId, UIA3Automation automation,
++            string expectedAlias, bool captureAvatar = false)
++        {
++            using var process = System.Diagnostics.Process.GetProcessById(processId);
++            var main = Retry.WhileNull(() => WeChatAction.FindSignedInWindow(automation, processId, process.MainWindowHandle),
++                TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(200)).Result?.AsWindow();
++            if (main == null)
++                throw new InvalidOperationException("The signed-in WeChat window is unavailable.");
++            SupperMouseKey.CheckDesktopInput();
++            if (SupperMouseKey.CanUseDesktopInput == null) main.Focus();
++            var avatar = Retry.WhileNull(() => FindOwnAvatar(main), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(150)).Result;
++            if (avatar == null)
++                throw new InvalidOperationException("Could not locate the account avatar in the WeChat sidebar.");
++
++            var card = FindProfileAvatar(automation, main, processId);
++            // A profile from an earlier interaction may already be open. Close it before opening our own.
++            if (card != null)
++            {
++                SupperMouseKey.CheckDesktopInput();
++                Keyboard.Type(VirtualKeyShort.ESC);
++                Retry.WhileTrue(() => FindProfileAvatar(automation, main, processId) != null,
++                    TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(100));
++                if (FindProfileAvatar(automation, main, processId) != null)
++                    throw new InvalidOperationException("The previous WeChat profile remained open.");
++            }
++            var bounds = avatar.BoundingRectangle;
++            SupperMouseKey.CheckDesktopInput();
++            SupperMouseKey.MoveTo(new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2));
++            SupperMouseKey.LeftClick();
++            try
++            {
++                card = Retry.WhileNull(() => FindProfileAvatar(automation, main, processId), TimeSpan.FromSeconds(4),
++                    TimeSpan.FromMilliseconds(150)).Result;
++                if (card == null)
++                    throw new InvalidOperationException("The WeChat account profile did not open.");
++                var account = Retry.WhileNull(() => ReadProfileAlias(card, main), TimeSpan.FromSeconds(2),
++                    TimeSpan.FromMilliseconds(150)).Result;
++                if (account == null || (!string.IsNullOrEmpty(expectedAlias) &&
++                    !string.Equals(account, expectedAlias, StringComparison.OrdinalIgnoreCase)))
++                    throw new InvalidOperationException("Could not verify the account ID in the WeChat profile.");
++                var name = card.Name?.Trim();
++                if (string.IsNullOrWhiteSpace(name))
++                    name = avatar.Name?.Trim();
++                if (string.IsNullOrWhiteSpace(name))
++                    throw new InvalidOperationException("Could not read the nickname in the WeChat account profile.");
++                var info = new OwerInfo { WxId = account, NickName = name };
++                if (captureAvatar)
++                {
++                    var folder = Path.Combine(AppContext.BaseDirectory, "Avator");
++                    Directory.CreateDirectory(folder);
++                    info.AvatorPath = Path.Combine(folder, account + ".png");
++                    card.CaptureToFile(info.AvatorPath);
++                }
++                return (info, main);
++            }
++            finally
++            {
++                if (card != null && (SupperMouseKey.CanUseDesktopInput?.Invoke() ?? true))
++                    Keyboard.Type(VirtualKeyShort.ESC);
++            }
++        }
++
++        private static bool VisibleAvatar(AutomationElement element) => element.IsEnabled &&
++            !element.Properties.IsOffscreen.ValueOrDefault && !element.BoundingRectangle.IsEmpty;
++
++        private static AutomationElement FindOwnAvatar(Window main)
++        {
++            var navigation = WeChatAction.FindNavigationBar(main);
++            if (navigation == null) return null;
++            var avatars = navigation.FindAllDescendants(cf => cf.ByClassName("mmui::ContactHeadView"))
++                .Where(VisibleAvatar).Take(2).ToArray();
++            if (avatars.Length != 0) return avatars.Length == 1 ? avatars[0] : null;
++
++            // Some layouts expose the avatar next to the navigation toolbar in the same column.
++            var topTab = navigation.FindAllDescendants(cf => cf.ByClassName("mmui::XTabBarItem"))
++                .Where(VisibleAvatar).OrderBy(tab => tab.BoundingRectangle.Top).FirstOrDefault();
++            if (topTab == null) return null;
++            var tab = topTab.BoundingRectangle;
++            avatars = main.FindAllDescendants(cf => cf.ByClassName("mmui::ContactHeadView")).Where(VisibleAvatar)
++                .Where(head =>
++                {
++                    var bounds = head.BoundingRectangle;
++                    var center = bounds.Left + bounds.Width / 2;
++                    return tab.Left <= center && center < tab.Right && bounds.Bottom <= tab.Bottom
++                        && bounds.Top < tab.Top && tab.Top - bounds.Bottom <= tab.Height * 2;
++                }).Take(2).ToArray();
++            return avatars.Length == 1 ? avatars[0] : null;
++        }
++
++        private static AutomationElement FindProfileAvatar(UIA3Automation automation, Window main, int processId)
++        {
++            AutomationElement Find(AutomationElement root) => root?.FindAllDescendants(cf =>
++                cf.ByAutomationId("head_image_v_view.head_view_").And(cf.ByControlType(ControlType.Button)))
++                .FirstOrDefault(VisibleAvatar);
++
++            var handle = main.Properties.NativeWindowHandle.Value;
++            return WeChatAction.ListWindows(processId).Where(window => window.Visible && window.Hwnd != handle)
++                .Select(window => automation.FromHandle(window.Hwnd))
++                .Where(window => window != null && (WeChatAction.IsClientWindowTitle(window.Properties.Name.ValueOrDefault)
++                    || window.Properties.ClassName.ValueOrDefault == "mmui::ProfileUniquePop"))
++                .Select(Find).FirstOrDefault(avatar => avatar != null)
++                ?? Find(main.FindFirstDescendant(cf => cf.ByClassName("mmui::ProfileUniquePop")));
++        }
++
++        private static string ReadProfileAlias(AutomationElement avatar, Window main)
++        {
++            var panel = avatar.GetParent();
++            for (var depth = 0; panel != null && !panel.Equals(main) && depth < 4; depth++, panel = panel.GetParent())
++            {
++                var alias = WeChatAction.ReadProfileAccountId(panel);
++                if (alias != null) return alias;
++            }
++            return null;
++        }
++
+ 
+         /// <summary>
+         /// 释放资源
+@@ -574,4 +649,4 @@ namespace WeChatAuto.Components
              }
          }
      }
@@ -1530,20 +1724,24 @@ index dfbe4c2..da6ac26 100644
          public static string MessagePopupMenu_Copy = "/Window[@Name='Weixin']/MenuItem[@Name='复制'][@ClassName='mmui::XMenuView'] | /Window[@Name='Weixin']/MenuItem[@Name='复制'][@ClassName='mmui::XMenu']";
          //消息列表弹出的下载菜单xpath
 diff --git a/WeChatAuto4_X/WeChatAuto/Utils/WeChatAction.cs b/WeChatAuto4_X/WeChatAuto/Utils/WeChatAction.cs
-index 18037ed..3c0984f 100644
+index 18037ed..76227a2 100644
 --- a/WeChatAuto4_X/WeChatAuto/Utils/WeChatAction.cs
 +++ b/WeChatAuto4_X/WeChatAuto/Utils/WeChatAction.cs
-@@ -7,6 +7,9 @@ using System.Runtime.InteropServices;
+@@ -5,8 +5,13 @@ using System.Linq;
+ using System.Management;
+ using System.Runtime.InteropServices;
  using System.Text;
++using System.Text.RegularExpressions;
  using System.Threading;
  using Microsoft.Win32.SafeHandles;
 +using FlaUI.Core.AutomationElements;
 +using FlaUI.Core.Definitions;
 +using FlaUI.UIA3;
++using WeChatAuto.Extentions;
  
  namespace WeChatAuto.Utils
  {
-@@ -274,7 +277,7 @@ namespace WeChatAuto.Utils
+@@ -274,7 +279,7 @@ namespace WeChatAuto.Utils
          }
  
          /// <summary>
@@ -1552,7 +1750,7 @@ index 18037ed..3c0984f 100644
          /// 关窗后 Vis=False 仍在；绝不要选 WxTrayIconMessageWindow。
          /// </summary>
          public static IntPtr FindMainHwnd(int pid)
-@@ -283,7 +286,7 @@ namespace WeChatAuto.Utils
+@@ -283,7 +288,7 @@ namespace WeChatAuto.Utils
  
              var main = wins.FirstOrDefault(w =>
                  w.Class.IndexOf("QWindowIcon", StringComparison.OrdinalIgnoreCase) >= 0
@@ -1561,14 +1759,15 @@ index 18037ed..3c0984f 100644
                  && w.Class.IndexOf("WxTrayIcon", StringComparison.OrdinalIgnoreCase) < 0);
  
              if (main.Hwnd != IntPtr.Zero) return main.Hwnd;
-@@ -295,6 +298,58 @@ namespace WeChatAuto.Utils
+@@ -295,6 +300,76 @@ namespace WeChatAuto.Utils
              return main.Hwnd;
          }
  
 +        /// <summary>Finds the main navigation used by a signed-in desktop client.</summary>
 +        public static AutomationElement FindNavigationBar(AutomationElement window) =>
++            window?.FindFirstDescendant(cf => cf.ByAutomationId("MainView.main_tabbar")) ??
 +            window?.FindFirstDescendant(cf => cf.ByControlType(ControlType.ToolBar)
-+                .And(cf.ByAutomationId("MainView.main_tabbar").Or(cf.ByName("导航"))
++                .And(cf.ByName("导航")
 +                    .Or(cf.ByName("導覽")).Or(cf.ByName("導航")).Or(cf.ByName("Navigation"))));
 +
 +        /// <summary>Finds a verified signed-in main window without changing its visibility or focus.</summary>
@@ -1617,10 +1816,27 @@ index 18037ed..3c0984f 100644
 +                || string.Equals(label, "Weixin ID", StringComparison.OrdinalIgnoreCase);
 +        }
 +
++        internal static string ReadProfileAccountId(AutomationElement profile)
++        {
++            foreach (var field in profile.FindAllDescendants(cf => cf.ByControlType(ControlType.Text)))
++            {
++                if (field.Properties.IsOffscreen.ValueOrDefault) continue;
++                var label = (field.Name ?? "").Trim();
++                var separator = label.IndexOfAny(new[] { ':', '：' });
++                if (!IsAccountIdLabel(separator < 0 ? label : label.Substring(0, separator)))
++                    continue;
++                var alias = separator < 0 ? "" : label.Substring(separator + 1).Trim();
++                if (alias.Length == 0) alias = field.GetSibling(1)?.Name?.Trim() ?? "";
++                if (Regex.IsMatch(alias, @"\A[A-Za-z0-9_-]{1,60}\z"))
++                    return alias;
++            }
++            return null;
++        }
++
          /// <summary>找托盘消息窗（调试用；不要 Close 它）。</summary>
          public static IntPtr FindTrayMsgHwnd(int pid)
          {
-@@ -660,4 +715,4 @@ namespace WeChatAuto.Utils
+@@ -660,4 +735,4 @@ namespace WeChatAuto.Utils
  
          #endregion
      }
