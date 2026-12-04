@@ -3,8 +3,9 @@ import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
@@ -19,7 +20,7 @@ class WeChatConnectionTests(unittest.TestCase):
             server, ACTIVE_ACCOUNT=self.account, STATUS_CACHE=(100, self.initial), STATUS_LAST_CONFIRMED=100,
             READER_SETUP={"state": "ready", "pid": 41, "generation": "fixture", "retryAt": 0},
             STATUS_LOCK=Lock(), STATUS_PROBE_LOCK=Lock(), BACKGROUND_LOCK=Lock(), AUTOMATION_LOCK=Lock(),
-            SDK_CHILD=None, BACKGROUND_INBOX={}, AUTOMATION_STATUS={}, GROUP_WORKER_TOKEN="fixture-token",
+            SDK_CHILD=None, BACKGROUND_INBOX={}, BACKGROUND_RECOVERY=None, AUTOMATION_STATUS={}, GROUP_WORKER_TOKEN="fixture-token",
             AUTOMATION_PAUSED=Event(), WORKBENCH_EXIT=Event(),
         ))
         self.enterContext(patch.object(server, "reader_files_current", return_value=True))
@@ -104,6 +105,88 @@ class WeChatConnectionTests(unittest.TestCase):
                 release.set()
             first.result(timeout=3)
         probe.assert_called_once()
+
+    def test_receiver_supervisor_keeps_running_after_a_probe_error(self):
+        stop = Mock()
+        stop.wait.side_effect = [False, False, True]
+        disabled = {"ready": False, "replyEnabled": False, "groupEnabled": False}
+        with (patch.object(server, "prepare_managed_bridge", return_value=True),
+              patch.object(server, "read_account", side_effect=[OSError("Probe interrupted"), None]) as probe,
+              patch.object(server, "group_runtime", return_value=disabled) as config):
+            server.monitor_group_worker(stop, 1)
+        self.assertEqual(probe.call_count, 2)
+        config.assert_called_once()
+
+    def test_receiver_supervisor_does_not_wait_for_the_moments_window_lock(self):
+        stop = Mock()
+        stop.wait.side_effect = [False, False, True]
+        lease = Mock()
+        lease.acquire.return_value = False
+        ready = {"ready": True, "replyEnabled": True, "groupEnabled": True, "replyReady": True, "groupReady": True}
+        with (patch.multiple(server, SDK=Path(__file__), DOTNET=Path(__file__), SDK_WINDOW_LOCK=lease,
+                             MOMENTS_DESKTOP_REQUESTED=Event()),
+              patch.object(server, "prepare_managed_bridge", return_value=True),
+              patch.object(server, "read_account") as probe,
+              patch.object(server, "group_runtime", return_value=ready),
+              patch.object(server, "start_local_process") as start):
+            server.monitor_group_worker(stop, 1)
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(lease.acquire.call_count, 2)
+        self.assertTrue(all(call.kwargs == {"blocking": False} for call in lease.acquire.call_args_list))
+        start.assert_not_called()
+
+    def test_receiver_supervisor_stops_a_worker_that_has_stalled(self):
+        stop = Mock()
+        stop.is_set.return_value = False
+        ticks = iter((100.0, 100.0 + server.AUTOMATION_STALL_SECONDS + 1, None))
+        clock = 0.0
+
+        def wait(_):
+            nonlocal clock
+            tick = next(ticks)
+            if tick is None:
+                return True
+            clock = tick
+            return False
+
+        stop.wait.side_effect = wait
+        child = Mock()
+        child.poll.return_value = None
+        ready = {"ready": True, "replyEnabled": True, "groupEnabled": False, "replyReady": True, "groupReady": False}
+        with (patch.multiple(server, SDK=Path(__file__), DOTNET=Path(__file__), MOMENTS_DESKTOP_REQUESTED=Event()),
+              patch.object(server, "prepare_managed_bridge", return_value=True), patch.object(server, "read_account"),
+              patch.object(server, "group_runtime", return_value=ready),
+              patch.object(server.time, "monotonic", side_effect=lambda: clock),
+              patch.object(server, "start_local_process", return_value=child) as start):
+            server.monitor_group_worker(stop, 1)
+        start.assert_called_once()
+        child.terminate.assert_called_once()
+
+    def test_bridge_download_keeps_the_bundled_connection_probe_available(self):
+        home = Path(self.enterContext(TemporaryDirectory()))
+        bundled = home / ".run" / "sdk"
+        bundled.mkdir(parents=True)
+        old_bridge = bundled / "WeChatBridge.dll"
+        old_bridge.touch()
+        attempts = 0
+
+        def install(_repository, _bundled, _target):
+            nonlocal attempts
+            attempts += 1
+            self.assertEqual(server.SDK, old_bridge)
+            if attempts == 1:
+                raise server.release_update.UpdateError("Temporary download problem")
+
+        stop = Mock()
+        stop.is_set.return_value = False
+        with (patch.multiple(server, APP_HOME=home, ROOT=home / "updated", MANAGED_UPDATE=True, SDK=old_bridge),
+              patch.object(server.release_update, "bridge_ready", return_value=False),
+              patch.object(server.release_update, "configured_repository", return_value="test/repo"),
+              patch.object(server.release_update, "install_bridge", side_effect=install),
+              patch.object(server, "read_settings", return_value={"reply": {"enabled": False}, "group": {"enabled": False}})):
+            self.assertTrue(server.prepare_managed_bridge(stop))
+            self.assertEqual(server.SDK.parent.name, server.release_update.BRIDGE_VERSION)
+        self.assertEqual(attempts, 2)
 
 
 if __name__ == "__main__":

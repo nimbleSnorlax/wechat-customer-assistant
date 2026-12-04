@@ -19,10 +19,12 @@ class BackgroundQueueTests(unittest.TestCase):
 
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
-        account = {"directory": Path(directory), "source": {"profile": self.owner, "historyAvailable": True}}
+        self.account = {"key": "fixture-account", "directory": Path(directory),
+                        "source": {"profile": self.owner, "historyAvailable": True}}
         self.inbox = {"revision": None, "started": 0, "seen": {}, "pending": {}}
         self.enterContext(patch.multiple(
-            server, ACTIVE_ACCOUNT=account, CLI=Path(__file__), BACKGROUND_INBOX=self.inbox,
+            server, ACTIVE_ACCOUNT=self.account, CLI=Path(__file__), BACKGROUND_INBOX=self.inbox, BACKGROUND_RECOVERY=None,
+            STATUS_CACHE=(0, {"connectionChecking": False}), SDK_CHILD=None, GROUP_WORKER_TOKEN="fixture-worker",
             AUTOMATION_PAUSED=Event(), MOMENTS_DESKTOP_REQUESTED=Event(), WORKBENCH_EXIT=Event(),
             AUTOMATION_STATUS={}, REPLY_LOOKUPS=set(), BACKGROUND_LOCK=Lock(),
             BACKGROUND_SCAN_LOCK=Lock(), BACKGROUND_DISPATCH_LOCK=Lock(),
@@ -156,6 +158,141 @@ class BackgroundQueueTests(unittest.TestCase):
             server.update_background_message(failed | {"revision": self.revision}, defer=True)
             self.assertEqual(self.next()["message"], "Newer message")
 
+    def test_verified_reconnection_restores_the_queue_and_reads_messages_during_the_gap(self):
+        self.configure()
+        self.scan()
+        first, second = self.people[:2]
+        self.receive(first, "Arrived before reconnect")
+        self.scan()
+        pending = self.next()
+        server.change_active_account(None, retain_background=True)
+        self.assertIsNone(self.next())
+        self.receive(second, "Arrived while reconnecting", seconds=2)
+        server.change_active_account(self.account | {"processId": 42})
+        self.inbox = server.BACKGROUND_INBOX
+        with self.assertRaisesRegex(server.AppError, "重新核对"):
+            self.next()
+        self.scan()
+        self.assertEqual(self.next()["eventId"], pending["eventId"])
+        self.ack(self.next())
+        self.assertEqual(self.next()["customerId"], second)
+
+    def test_recovery_does_not_transfer_to_another_account(self):
+        self.configure()
+        self.scan()
+        self.receive(self.people[0], "Only belongs to the previous account")
+        self.scan()
+        self.assertTrue(self.inbox["pending"])
+        server.change_active_account(None, retain_background=True)
+        other = self.account | {"key": "other-account", "source": {"profile": "other-owner"}}
+        server.change_active_account(other)
+        self.assertFalse(server.BACKGROUND_INBOX["pending"])
+        self.assertIsNone(server.BACKGROUND_RECOVERY)
+
+    def test_unreadable_contacts_do_not_use_up_every_background_scan(self):
+        self.configure(reply=None, group=True)
+        self.scan()
+        for position, person in enumerate(self.people[:4], 1):
+            self.receive(person, f"New request {position}", seconds=position)
+
+        def contact(identifier):
+            if identifier in self.people[:3]:
+                raise server.AppError("Temporarily unavailable", 503)
+            return self.contact(identifier)
+
+        with patch.object(server, "history_private_contact", side_effect=contact):
+            self.scan()
+            self.scan()
+        self.assertEqual(self.next()["customerId"], self.people[3])
+
+    def test_reply_resolves_only_the_contact_for_the_current_message(self):
+        self.configure()
+        self.scan()
+        self.receive(self.people[0], "Needs an answer")
+        self.scan()
+        item = self.next()
+
+        def directory(*arguments):
+            identifier = arguments[-1].removeprefix("--detail=")
+            if identifier == self.people[1]:
+                raise server.AppError("Old contact no longer exists", 409)
+            return {"username": identifier, "alias": identifier, "is_group": False}
+
+        with patch.object(server, "wechat_cli", side_effect=directory) as query:
+            resolved = server.group_runtime(resolve=True, event_id=item["eventId"])
+            self.assertEqual([contact["id"] for contact in resolved["replyTargets"]], [self.people[0]])
+            self.assertEqual([call.args[-1] for call in query.call_args_list],
+                             [f"--detail={self.owner}", f"--detail={self.people[0]}"])
+
+    def test_group_preparation_can_resume_without_creating_twice(self):
+        self.configure(reply=None, group=True)
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "Customer explicitly asks for a group")
+        self.scan()
+        event = self.next() | {"revision": self.revision}
+        plan = server.build_group_plan(event)["plan"]
+        self.assertEqual(server.build_group_plan(event)["plan"], plan)
+        request = event | {"id": plan["id"]}
+        server.MOMENTS_DESKTOP_REQUESTED.set()
+        self.assertFalse(server.begin_group_creation(request)["allowed"])
+        server.MOMENTS_DESKTOP_REQUESTED.clear()
+        self.assertTrue(server.begin_group_creation(request)["allowed"])
+        self.assertFalse(server.begin_group_creation(request)["allowed"])
+        self.assertIsNone(server.build_group_plan(event)["plan"])
+        receipt = {"id": plan["id"], "completedAt": "2026-12-04T10:00:00+00:00"}
+        server.finish_group_plan(receipt | {"state": "created", "members": ["Owner", "Customer", "Adviser"]})
+        server.MOMENTS_DESKTOP_REQUESTED.set()
+        self.assertFalse(server.group_runtime()["groupReady"])
+        self.assertTrue(server.group_runtime()["groupMayFinish"])
+        server.finish_group_plan(receipt | {"state": "welcomed"})
+        server.finish_group_plan(receipt | {"state": "completed", "actualGroupName": plan["groupName"]})
+        log = server.operation_records("group", "")["items"]
+        self.assertEqual([(record["groupName"], record["welcomeStatus"]) for record in log],
+                         [(plan["groupName"], "completed")])
+
+    def test_group_prepared_for_an_old_message_cannot_start(self):
+        self.configure(reply=None, group=True)
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "The first group request")
+        self.scan()
+        event = self.next() | {"revision": self.revision}
+        plan = server.build_group_plan(event)["plan"]
+        self.receive(chat, "Please use this newer detail", seconds=2)
+        self.scan()
+        self.assertFalse(server.begin_group_creation(event | {"id": plan["id"]})["allowed"])
+        replacement = server.build_group_plan(self.next() | {"revision": self.revision})["plan"]
+        self.assertNotEqual(replacement["id"], plan["id"])
+
+    def test_workbench_restart_recovers_only_a_verified_unstarted_group(self):
+        self.configure(reply=None, group=True)
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "Verified before restart")
+        self.scan()
+        before = self.next() | {"revision": self.revision}
+        plan = server.build_group_plan(before)["plan"]
+        self.inbox = server.BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
+        self.scan()
+        resumed = self.next() | {"revision": self.revision}
+        self.assertEqual(server.build_group_plan(resumed)["plan"], plan)
+        self.classify.assert_called_once()
+
+    def test_window_handoff_leaves_a_ready_reply_available(self):
+        self.configure()
+        self.scan()
+        self.receive(self.people[0], "Waiting for the window")
+        self.scan()
+        item = self.next()
+        plan = self.reply_plan(item)["plan"]
+        server.MOMENTS_DESKTOP_REQUESTED.set()
+        request = {"id": plan["id"], "revision": self.revision}
+        self.assertFalse(server.begin_reply_delivery(request)["allowed"])
+        server.MOMENTS_DESKTOP_REQUESTED.clear()
+        self.assertEqual(self.reply_plan(self.next())["plan"], plan)
+        self.assertTrue(server.begin_reply_delivery(request)["allowed"])
+
     def test_while_group_model_is_busy_new_messages_replace_only_their_own_chat(self):
         self.configure(group=True)
         self.scan()
@@ -279,6 +416,10 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual(self.reply_plan(item), {"plan": None, "retry": True})
         self.assertEqual(self.next()["customerId"], second)
         self.assertIn(first, self.inbox["pending"])
+        retry_at = self.inbox["pending"][first]["replyRetryAt"]
+        with patch.object(server.time, "monotonic", return_value=retry_at):
+            self.assertEqual(self.reply_plan(self.next()), {"plan": None, "retry": True})
+            self.assertEqual(self.next()["customerId"], second)
 
 
 if __name__ == "__main__":

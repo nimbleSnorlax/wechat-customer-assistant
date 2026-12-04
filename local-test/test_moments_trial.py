@@ -7,9 +7,9 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, Lock
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -342,9 +342,12 @@ class MomentsExecutionTests(unittest.TestCase):
             self.assertEqual(settings["groups"], [*groups, {"id": None, "name": "待添加群"}])
             server.maybe_schedule_moments(datetime(2026, 11, 30, 10, 19))
             self.assertFalse(server.operation_records("moments", "")["items"])
-            server.maybe_schedule_moments(datetime(2026, 11, 30, 10, 20))
+            with patch.object(server, "STATUS_CACHE", (0, {"connectionChecking": True})):
+                server.maybe_schedule_moments(datetime(2026, 11, 30, 10, 20))
+            self.assertFalse(server.operation_records("moments", "")["items"])
+            server.maybe_schedule_moments(datetime(2026, 11, 30, 10, 22))
             wait_for_task()
-            server.maybe_schedule_moments(datetime(2026, 11, 30, 10, 20, 30))
+            server.maybe_schedule_moments(datetime(2026, 11, 30, 10, 22, 30))
             wait_for_task()
             self.assertEqual(len(server.operation_records("moments", "")["items"]), 1)
             server.start_moments_run()
@@ -422,6 +425,30 @@ class MomentsLikeTests(unittest.TestCase):
             self.assertEqual(self.wait_for_records()[0]["state"], "daily_limit")
         self.assertEqual(desktop.call_count, 2)
 
+    def test_partial_native_like_receipt_survives_an_interrupted_run(self):
+        self.save()
+        first_key = hashlib.sha256(self.posts[0].encode()).hexdigest()
+        partial = subprocess.CompletedProcess([], 1,
+            f"liked-key:{first_key}\nliked-detail|{first_key}|2026-12-04T10:00:00Z\n", "interrupted")
+        with patch.object(server, "run_moments_desktop", side_effect=[self.scan, partial]):
+            server.start_moments_like_run()
+            row = self.wait_for_records()[0]
+        self.assertEqual((row["state"], row["liked"], row["attempts"]), ("unconfirmed", 1, 3))
+        self.assertEqual(server.recorded_moments_like_keys([first_key]), {first_key})
+
+    def test_scheduled_likes_can_run_after_connection_recovers(self):
+        self.save(scheduled=True)
+        scheduled_time = datetime.now().replace(hour=9, minute=30, second=0, microsecond=0)
+        confirmed = subprocess.CompletedProcess([], 0, "likes:3:1:1:1\n", "")
+        with patch.object(server, "run_moments_desktop", side_effect=[self.scan, confirmed]) as desktop:
+            with patch.object(server, "STATUS_CACHE", (0, {"connectionChecking": True})):
+                server.maybe_schedule_moments(scheduled_time)
+            desktop.assert_not_called()
+            server.maybe_schedule_moments(scheduled_time + timedelta(minutes=2))
+            self.assertEqual(self.wait_for_records()[0]["state"], "liked")
+            server.maybe_schedule_moments(scheduled_time + timedelta(minutes=3))
+            self.assertEqual(len(self.wait_for_records()), 1)
+
     def test_invalid_review_cannot_send_likes(self):
         self.save()
         self.model.return_value = '{"approve":[{"id":99,"evidence":"不属于本轮"}]}'
@@ -491,6 +518,57 @@ class WeChatWindowSetupTests(unittest.TestCase):
             with self.assertRaisesRegex(server.AppError, "正在执行其他操作"):
                 server.open_wechat_for_setup()
         sdk.assert_not_called()
+
+    def test_moments_can_restore_the_same_minimized_window(self):
+        account = {"processId": 44}
+        main = {"processId": 44, "windowHandle": 82}
+        hidden = {"windows": 0, "inactiveMainWindows": [main]}
+        with (patch.multiple(server, ACTIVE_ACCOUNT=account, STATUS_CACHE=(0, main), SDK_CHILD=None,
+                             AUTOMATION_PAUSED=Event(), WORKBENCH_EXIT=Event(), MOMENTS_DESKTOP_REQUESTED=Event()),
+              patch.object(server, "history_profile", return_value="test"),
+              patch.object(server, "history_source", return_value={"name": "Fixture owner"}),
+              patch.object(server, "moments_desktop_program", return_value="test.exe"),
+              patch.object(server, "sdk_response", return_value=hidden),
+              patch.object(server, "run_local", return_value=subprocess.CompletedProcess([], 0, "", "")) as native):
+            for mode in ("private", "export", "scan-likes", "like"):
+                server.run_moments_desktop("test", mode, [], 5)
+                self.assertEqual(native.call_args.args[0], ["test.exe", "44", mode, "Fixture owner", "82"])
+                self.assertEqual(native.call_args.kwargs["keep_timeout_output"], mode == "like")
+
+    def test_moments_does_not_restore_an_unverified_window(self):
+        account = {"processId": 44}
+        main = {"processId": 44, "windowHandle": 82}
+        replacement = {"processId": 44, "windowHandle": 93}
+        hidden = {"windows": 0, "inactiveMainWindows": [replacement]}
+        with (patch.multiple(server, ACTIVE_ACCOUNT=account, STATUS_CACHE=(0, main), SDK_CHILD=None,
+                             AUTOMATION_PAUSED=Event(), WORKBENCH_EXIT=Event(), MOMENTS_DESKTOP_REQUESTED=Event()),
+              patch.object(server, "history_profile", return_value="test"),
+              patch.object(server, "moments_desktop_program"),
+              patch.object(server, "sdk_response", return_value=hidden),
+              patch.object(server, "run_local") as native):
+            with self.assertRaises(MomentsDeliveryBlocked):
+                server.run_moments_desktop("test", "like", [], 5)
+        native.assert_not_called()
+
+    def test_moments_waits_for_an_inflight_operation_to_finish(self):
+        clock = 0.0
+
+        def wait(seconds):
+            nonlocal clock
+            clock += seconds
+
+        class Child:
+            def poll(self):
+                return None if clock < 25 else 0
+
+        with (patch.multiple(server, SDK_CHILD=Child(), SDK_WINDOW_LOCK=Lock(), MOMENTS_DESKTOP_REQUESTED=Event(),
+                             AUTOMATION_PAUSED=Event(), WORKBENCH_EXIT=Event()),
+              patch.object(server.time, "monotonic", side_effect=lambda: clock),
+              patch.object(server.time, "sleep", side_effect=wait)):
+            with server.moments_desktop():
+                self.assertGreaterEqual(clock, 25)
+                self.assertTrue(server.MOMENTS_DESKTOP_REQUESTED.is_set())
+            self.assertFalse(server.MOMENTS_DESKTOP_REQUESTED.is_set())
 
 
 if __name__ == "__main__":

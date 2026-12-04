@@ -23,6 +23,7 @@ import urllib.request
 import zipfile
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -61,7 +62,10 @@ BACKGROUND_LOCK = threading.Lock()
 BACKGROUND_SCAN_LOCK = threading.Lock()
 BACKGROUND_DISPATCH_LOCK = threading.Lock()
 BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
+BACKGROUND_RECOVERY = None
+BACKGROUND_RECONNECT_SECONDS = 5 * 60
 BACKGROUND_MODEL_RETRY_DELAY = 20
+BACKGROUND_CONTACT_RETRY_DELAY = 30
 BACKGROUND_DESKTOP_RETRY_DELAY = 20
 BACKGROUND_FOCUS_RETRY_DELAY = 15
 REPLY_LOOKUPS = set()
@@ -76,6 +80,8 @@ MOMENTS_RUN_LOCK = threading.Lock()
 MOMENTS_LIKE_RUN_LOCK = threading.Lock()
 MOMENTS_RUN_OWNER = secrets.token_hex(16)
 MOMENTS_DESKTOP_REQUESTED = threading.Event()
+MOMENTS_DESKTOP_HANDOFF_SECONDS = 100
+MOMENTS_SCHEDULE_GRACE_MINUTES = 5
 MOMENTS_DESKTOP_SOURCE = ""
 MOMENTS_VIDEO_SOURCE = ""
 KNOWLEDGE_PICKER_SOURCE = ""
@@ -117,6 +123,7 @@ AUTOMATION_LOCK = threading.Lock()
 AUTOMATION_STATUS = {}
 AUTOMATION_HEARTBEAT_SECONDS = 30
 AUTOMATION_BUSY_HEARTBEAT_SECONDS = 120
+AUTOMATION_STALL_SECONDS = 180
 GROUP_WORKER_TOKEN = secrets.token_urlsafe(32)
 UPDATE_LOCK = threading.Lock()
 UPDATE_INSTALL_LOCK = threading.Lock()
@@ -831,7 +838,7 @@ def stop_workbench():
             "UPDATE settings SET value=json_set(value, '$.enabled', json('false')) WHERE name IN ('reply', 'group')")
 
 
-def run_local(command, timeout, input_text=None, *, desktop_control=False):
+def run_local(command, timeout, input_text=None, *, desktop_control=False, keep_timeout_output=False):
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -849,7 +856,9 @@ def run_local(command, timeout, input_text=None, *, desktop_control=False):
             return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
         except subprocess.TimeoutExpired:
             process.kill()
-            process.communicate()
+            stdout, stderr = process.communicate()
+            if keep_timeout_output:
+                return subprocess.CompletedProcess(command, process.returncode or -1, stdout, stderr)
             raise
         finally:
             forget_local_process(process)
@@ -998,14 +1007,29 @@ def history_profile():
     return history_source().get("profile", "")
 
 
-def change_active_account(account):
-    global ACTIVE_ACCOUNT, GROUP_WORKER_TOKEN, BACKGROUND_INBOX
-    if ACTIVE_ACCOUNT is account:
-        return
-    ACTIVE_ACCOUNT = account
-    GROUP_WORKER_TOKEN = secrets.token_urlsafe(32)
+def change_active_account(account, *, retain_background=False):
+    global ACTIVE_ACCOUNT, GROUP_WORKER_TOKEN, BACKGROUND_INBOX, BACKGROUND_RECOVERY
     with BACKGROUND_LOCK:
-        BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
+        previous = ACTIVE_ACCOUNT
+        if previous is account:
+            if account is None and (not retain_background or (BACKGROUND_RECOVERY and time.monotonic() >= BACKGROUND_RECOVERY[1])):
+                BACKGROUND_RECOVERY = None
+            return
+        next_key = account["key"] if account else None
+        now = time.monotonic()
+        if previous and BACKGROUND_INBOX.get("revision") and (retain_background or previous["key"] == next_key):
+            BACKGROUND_RECOVERY = (previous["key"], now + BACKGROUND_RECONNECT_SECONDS, deepcopy(BACKGROUND_INBOX))
+        elif previous:
+            BACKGROUND_RECOVERY = None
+        recovered = None
+        if account is not None and BACKGROUND_RECOVERY:
+            key, expires, saved = BACKGROUND_RECOVERY
+            if next_key == key and now < expires and saved["revision"][1] == account["source"]["profile"]:
+                recovered = saved | {"needsScan": True, "readError": ""}
+            BACKGROUND_RECOVERY = None
+        ACTIVE_ACCOUNT = account
+        GROUP_WORKER_TOKEN = secrets.token_urlsafe(32)
+        BACKGROUND_INBOX = recovered or {"revision": None, "started": 0, "seen": {}, "pending": {}}
     with AUTOMATION_LOCK:
         AUTOMATION_STATUS.clear()
     if SDK_CHILD is not None and SDK_CHILD.poll() is None:
@@ -1131,9 +1155,11 @@ def apply_wechat_probe(detected, now, force):
     active = ACTIVE_ACCOUNT
     replaced_window = last_window and window and window != last_window
     if pid != last_pid or replaced_window or (active is not None and not reader_files_current(active)):
-        change_active_account(None)
+        change_active_account(None, retain_background=windows < 2)
         READER_SETUP.clear()
         READER_SETUP.update(state="idle", retryAt=0, pid=pid, generation=secrets.token_hex(12))
+    elif ACTIVE_ACCOUNT is None:
+        change_active_account(None, retain_background=windows < 2)
     if (pid and not checking and not hidden and READER_SETUP["state"] != "preparing"
             and (force or READER_SETUP["state"] in ("idle", "error") and now >= READER_SETUP["retryAt"])
             and not AUTOMATION_PAUSED.is_set() and not WORKBENCH_EXIT.is_set()):
@@ -2598,11 +2624,13 @@ def moments_desktop():
     with SDK_WINDOW_LOCK:
         MOMENTS_DESKTOP_REQUESTED.set()
         try:
-            deadline = time.monotonic() + 18
+            deadline = time.monotonic() + MOMENTS_DESKTOP_HANDOFF_SECONDS
             while SDK_CHILD is not None and SDK_CHILD.poll() is None:
                 if time.monotonic() >= deadline or AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set():
                     raise MomentsDeliveryBlocked("微信正被其他自动化使用，素材已保留。")
                 time.sleep(0.2)
+            if AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set():
+                raise MomentsDeliveryBlocked("工作台已暂停或正在退出，素材已保留。")
             yield
         finally:
             MOMENTS_DESKTOP_REQUESTED.clear()
@@ -2658,16 +2686,30 @@ def run_moments_desktop(owner, mode, parameters, timeout):
             raise MomentsDeliveryBlocked("微信账号已切换或自动化已暂停，素材已保留。")
         program = moments_desktop_program()
         with moments_desktop():
+            account = request_account()
+            previous = STATUS_CACHE[1]
+            expected_pid = account.get("processId", READER_SETUP.get("pid")) if account else None
+            confirmed = previous.get("windowHandle") if previous.get("processId") == expected_pid else None
             status = sdk_response((), STATUS_PROBE_TIMEOUT)
             pid = status.get("processId")
-            if status.get("windows") == 0:
+            window = status.get("windowHandle")
+            hidden = bool(expected_pid and confirmed and status.get("windows") == 0
+                          and {"processId": expected_pid, "windowHandle": confirmed} in status.get("inactiveMainWindows", []))
+            if hidden:
+                pid, window = expected_pid, confirmed
+            elif status.get("windows") == 0:
                 raise MomentsDeliveryBlocked("未找到已登录的微信窗口。请打开原来的微信窗口后执行。")
-            if status.get("windows") != 1 or not pid or pid != READER_SETUP.get("pid") or history_profile() != owner:
+            if ((status.get("windows") != 1 and not hidden) or not pid or pid != expected_pid
+                    or account is not ACTIVE_ACCOUNT or history_profile() != owner
+                    or (confirmed and window and confirmed != window)):
                 raise MomentsDeliveryBlocked("微信账号已切换，请重新识别后执行。")
             expected_name = history_source()["name"]
             body = "".join(base64.b64encode(value.encode()).decode() + "\n" for value in parameters)
             try:
-                result = run_local([str(program), str(pid), mode, expected_name], timeout, body, desktop_control=True)
+                command = [str(program), str(pid), mode, expected_name]
+                if window:
+                    command.append(str(window))
+                result = run_local(command, timeout, body, desktop_control=True, keep_timeout_output=mode == "like")
             except PermissionError as error:
                 raise MomentsDeliveryBlocked("Windows 未能启动本机微信发布组件，素材已保留。") from error
             except (subprocess.TimeoutExpired, OSError, ValueError):
@@ -3135,14 +3177,18 @@ def run_moments_like_task(run_id, settings, details):
         details["attempts"] = budget
         result = run_moments_desktop(owner, "like", [str(budget), str(MOMENTS_LIKE_SCAN_LIMIT), *approved], 105)
         report = moments_like_report(result, budget)
+        output = result.stdout if result is not None else ""
+        confirmed_keys = set(re.findall(r"^liked-key:([a-f0-9]{64})$", output, re.M)) & set(approved)
+        descriptions = {key: post for post, key in keys.items()}
         if report is None:
             state, details["message"] = "unconfirmed", "本轮点赞结果未能确认。下次执行前会核对微信里的点赞状态。"
+            if confirmed_keys:
+                details["likes"] = moments_like_details(output, descriptions, confirmed_keys, budget)
+                details["liked"] = len(details["likes"])
             return
         counts, stopped = report
         details.update(counts)
-        confirmed_keys = set(re.findall(r"^liked-key:([a-f0-9]{64})$", result.stdout, re.M)) & set(approved)
-        details["likes"] = moments_like_details(result.stdout, {key: post for post, key in keys.items()},
-                                                confirmed_keys, counts["liked"])
+        details["likes"] = moments_like_details(output, descriptions, confirmed_keys, counts["liked"])
         if counts["attempts"] > counts["liked"]:
             state, details["message"] = "unconfirmed", MOMENTS_DESKTOP_ERRORS["like_receipt"]
         elif stopped and counts["liked"] < budget:
@@ -3217,20 +3263,31 @@ def start_moments_like_run(scheduled_day=None):
         raise
 
 
+def moments_schedule_due(now, schedule):
+    if not isinstance(schedule, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", schedule):
+        return False
+    hour, minute = map(int, schedule.split(":"))
+    return 0 <= now.hour * 60 + now.minute - (hour * 60 + minute) < MOMENTS_SCHEDULE_GRACE_MINUTES
+
+
 def maybe_schedule_moments(now):
-    if ACTIVE_ACCOUNT is None or AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set():
+    if (ACTIVE_ACCOUNT is None or AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set()
+            or MOMENTS_DESKTOP_REQUESTED.is_set() or STATUS_CACHE[1].get("connectionChecking")):
         return
     scope = REQUEST_ACCOUNT.set(ACTIVE_ACCOUNT)
     try:
         settings = moments_settings()
-        when, day = now.strftime("%H:%M"), now.date().isoformat()
-        if settings["scheduleEnabled"] and settings["visibility"] and settings["groups"] and when == settings["scheduleTime"]:
+        day = now.date().isoformat()
+        if not history_profile():
+            return
+        if (settings["scheduleEnabled"] and settings["visibility"] and settings["groups"]
+                and moments_schedule_due(now, settings["scheduleTime"])):
             try:
                 start_moments_run(day)
             except AppError:
                 pass
         likes = moments_like_settings()
-        if likes["scheduleEnabled"] and when == likes["scheduleTime"]:
+        if likes["scheduleEnabled"] and moments_schedule_due(now, likes["scheduleTime"]):
             start_moments_like_run(day)
     finally:
         REQUEST_ACCOUNT.reset(scope)
@@ -3267,14 +3324,16 @@ def automation_readiness(reply, group, selected_targets, catalog):
     return reply_ready, group_ready
 
 
-def group_runtime(resolve=False):
+def group_runtime(resolve=False, event_id=None, resume_reply=False):
     settings = read_settings()
     group = settings["group"]
     reply = settings["reply"]
     catalog = read_wechat_tags() if reply["scope"] == "tags" else {}
     selected_targets = reply_targets(reply, catalog)
     reply_ready, group_ready = automation_readiness(reply, group, selected_targets, catalog)
-    if AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set():
+    stopped = AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set()
+    reply_may_finish, group_may_finish = reply_ready and not stopped, group_ready and not stopped
+    if stopped or MOMENTS_DESKTOP_REQUESTED.is_set():
         reply_ready = group_ready = False
     account = request_account()
     status = STATUS_CACHE[1]
@@ -3283,6 +3342,7 @@ def group_runtime(resolve=False):
         "enabled": group["enabled"] or reply["enabled"], "ready": group_ready or reply_ready,
         "groupEnabled": group["enabled"], "replyEnabled": reply["enabled"],
         "groupReady": group_ready, "replyReady": reply_ready, "revision": automation_revision(settings, catalog),
+        "groupMayFinish": group_may_finish, "replyMayFinish": reply_may_finish,
         "backgroundReceive": True,
         "weChatProcessId": process_id,
         "connectionChecking": status.get("connectionChecking", True),
@@ -3295,6 +3355,24 @@ def group_runtime(resolve=False):
     profile = history_profile()
     if not profile:
         raise AppError("没有匹配到本机微信资料账号。", 409)
+
+    with BACKGROUND_LOCK:
+        pending = (list(BACKGROUND_INBOX["pending"].values())
+                   if BACKGROUND_INBOX["revision"] == (result["revision"], profile) else [])
+    if event_id is not None:
+        pending = [item for item in pending if item["eventId"] == event_id]
+        reply_id = pending[0].get("replyCustomerId") if pending else None
+        if not pending and resume_reply and reply_ready:
+            with closing(database()) as connection:
+                held = connection.execute(
+                    "SELECT h.customer_id FROM reply_holds h LEFT JOIN reply_jobs j ON j.id=h.id "
+                    "WHERE h.id=? AND h.profile=? AND h.revision=? AND (j.id IS NULL OR j.state='ready')",
+                    (event_id, profile, result["revision"]),
+                ).fetchone()
+            reply_id = held["customer_id"] if held else None
+        selected_targets = [item for item in selected_targets if item["id"] == reply_id]
+        if not pending and not selected_targets:
+            return result | {"ownerAlias": "", "customers": [], "replyTargets": []}
 
     aliases = {}
 
@@ -3316,16 +3394,16 @@ def group_runtime(resolve=False):
         if match[1].casefold() != owner["alias"].casefold() or match[2].casefold() == owner["alias"].casefold():
             raise AppError("当前微信账号与联系人目录不一致，请重新读取。", 409)
         return item | {"alias": match[2]}
-    customers = []
-    if group_ready:
-        # The desktop worker's existing protocol resolves only verified incoming senders.
-        with BACKGROUND_LOCK:
-            if BACKGROUND_INBOX["revision"] == (result["revision"], profile):
-                customers = [item["groupCustomer"] | {"adviser": item["groupAdviser"]}
-                             for item in BACKGROUND_INBOX["pending"].values() if item.get("groupEligible")]
-    targets = [resolve_contact(item) for item in selected_targets] if reply_ready else []
-    if any(item["alias"].casefold() == owner["alias"].casefold() for item in targets):
-        raise AppError("自动回复联系人请选其他微信账号。", 409)
+    customers = [item["groupCustomer"] | {"adviser": item["groupAdviser"]}
+                 for item in pending if group_ready and item.get("groupEligible")]
+    try:
+        targets = [resolve_contact(item) for item in selected_targets] if reply_ready else []
+        if any(item["alias"].casefold() == owner["alias"].casefold() for item in targets):
+            raise AppError("自动回复联系人请选其他微信账号。", 409)
+    except AppError as error:
+        if event_id is None:
+            raise
+        raise AppError("当前会话的联系人暂未通过账号核对。", 422) from error
     return result | {"ownerAlias": owner["alias"], "customers": customers, "replyTargets": targets}
 
 
@@ -3394,9 +3472,20 @@ def read_background_texts(owner, chats, context_chats=(), context_limit=DEFAULTS
 
 
 def existing_group_job(connection, group_id, former_id):
+    # Older reservations did not distinguish preparation from starting the desktop action.
     return connection.execute(
-        "SELECT 1 FROM group_jobs WHERE customer_id=? OR customer_id COLLATE NOCASE=?", (group_id, former_id),
+        "SELECT 1 FROM group_jobs WHERE state!='prepared' AND (customer_id=? OR customer_id COLLATE NOCASE=?)",
+        (group_id, former_id),
     ).fetchone()
+
+
+def defer_background_model(item, kind, error):
+    retries = item.get(kind + "Retries", 0)
+    if retries >= 3 or not retryable_model_error(error):
+        return False
+    item[kind + "Retries"] = retries + 1
+    item[kind + "RetryAt"] = time.monotonic() + BACKGROUND_MODEL_RETRY_DELAY * 2 ** retries
+    return True
 
 
 def background_action(inbox, settings):
@@ -3427,10 +3516,9 @@ def background_action(inbox, settings):
                     eligible = classify_group_request(settings["reply"], settings["group"]["triggerRule"],
                                                       item["message"])["eligible"]
                 except AppError as error:
-                    if retryable_model_error(error) and "groupRetryAt" not in item:
-                        with BACKGROUND_LOCK:
-                            item["groupRetryAt"] = time.monotonic() + BACKGROUND_MODEL_RETRY_DELAY
-                        return None
+                    with BACKGROUND_LOCK:
+                        if pending.get(chat) is item and defer_background_model(item, "group", error):
+                            return None
                     report_automation_status({"kind": "group", "state": "error"})
             with BACKGROUND_LOCK:
                 item["groupEligible"] = eligible
@@ -3440,8 +3528,12 @@ def background_action(inbox, settings):
                     return None
                 continue
             if item.get("groupEligible"):
-                item["dispatched"] = True
-                return item.copy()
+                with closing(database()) as connection:
+                    existing = existing_group_job(connection, group_id, item["formerGroupId"])
+                if not existing:
+                    item["dispatched"] = True
+                    return item.copy()
+                item["groupEligible"] = False
             if item.get("replyCustomerId"):
                 with closing(database()) as connection:
                     exists = connection.execute("SELECT 1 FROM reply_jobs WHERE id=? AND state!='ready'",
@@ -3526,15 +3618,24 @@ def collect_background_messages(inbox):
                                        (revision, legacy_revision, profile))
                 ready_at_start = {row["id"] for row in connection.execute(
                     "SELECT id FROM reply_jobs WHERE state='ready' AND revision=?", (revision,))}
+                groups_at_start = {row["id"] for row in connection.execute(
+                    "SELECT id FROM group_jobs WHERE state='prepared'")}
             with BACKGROUND_LOCK:
                 inbox.update(revision=key, started=now, seen={}, pending={}, contacts={},
                              ownerAlias=owner_alias, ownerName=owner_name, adviserAccounts={},
-                             readyAtStart=ready_at_start, desktopRetries={}, focusRetryAt=0.0)
+                             readyAtStart=ready_at_start, groupsAtStart=groups_at_start,
+                             desktopRetries={}, focusRetryAt=0.0, contactRetryAt={})
         with BACKGROUND_LOCK:
             inbox["sessions"] = sessions
         ready_at_start = inbox["readyAtStart"]
+        groups_at_start = inbox.get("groupsAtStart", set())
         seen, pending = inbox["seen"], inbox["pending"]
         known_contacts = inbox["contacts"]
+        contact_retry = inbox.setdefault("contactRetryAt", {})
+        scan_time = time.monotonic()
+        for chat, retry_at in tuple(contact_retry.items()):
+            if retry_at <= scan_time:
+                del contact_retry[chat]
         lookups = 0
         candidates = {}
         direct_sessions = (row for row in sessions if isinstance(row, dict) and row.get("is_group") is False
@@ -3556,19 +3657,26 @@ def collect_background_messages(inbox):
                 prior = pending.pop(chat, None)
             queued_at = prior["queuedAt"] if prior and not prior.get("dispatched") else stamp
             reconnecting = first or stamp < inbox["started"]
-            if ((reconnecting and not ready_at_start)
+            preview_event = hashlib.sha256(f"background\n{chat}\n{stamp}\n{text_hash}".encode()).hexdigest() if reconnecting else None
+            resume_group = bool(reconnecting and group_ready and groups_at_start
+                                and group_plan_receipt(revision, preview_event, chat) in groups_at_start)
+            if ((reconnecting and preview_event not in ready_at_start and not resume_group)
                     or row.get("msg_type") != "文本" or not 0 < len(text) <= 2800):
                 seen[chat] = fingerprint
                 continue
-            check_group = group_ready and not reconnecting and chat not in adviser_ids
+            check_group = group_ready and (not reconnecting or resume_group) and chat not in adviser_ids
             if (reply_aliases or check_group or waiting_for_test_contact and not reconnecting) and chat not in known_contacts:
-                if lookups >= 3:
+                if lookups >= 3 or chat in contact_retry:
                     continue
                 lookups += 1
                 try:
-                    known_contacts[chat] = history_private_contact(chat)
+                    person = history_private_contact(chat)
                 except AppError:
+                    person = None
+                if person is None:
+                    contact_retry[chat] = time.monotonic() + BACKGROUND_CONTACT_RETRY_DELAY
                     continue
+                known_contacts[chat] = person
             person = known_contacts.get(chat)
             alias = person["alias"].casefold() if person else ""
             reply_id = chat if chat in reply_ids else reply_aliases.get(alias)
@@ -3592,11 +3700,8 @@ def collect_background_messages(inbox):
                     if adviser and adviser["alias"].casefold() == alias:
                         adviser = None
             customer = person if adviser else None
-            if reconnecting:
-                event = hashlib.sha256(f"background\n{chat}\n{stamp}\n{text_hash}".encode()).hexdigest()
-                if not reply_id or event not in ready_at_start:
-                    seen[chat] = fingerprint
-                    continue
+            if reconnecting and preview_event not in ready_at_start:
+                reply_id = None
             if not (reply_id or customer):
                 seen[chat] = fingerprint
                 continue
@@ -3624,12 +3729,24 @@ def collect_background_messages(inbox):
                 text_hash = hashlib.sha256(text.encode()).hexdigest()
                 event = hashlib.sha256(f"background\n{chat}\n{stamp}\n{text_hash}".encode()).hexdigest()
                 group_id = customer["id"] if customer else None
+                if first or stamp < inbox["started"]:
+                    if event not in ready_at_start:
+                        reply_id = None
+                    if group_id and group_plan_receipt(revision, event, group_id) not in groups_at_start:
+                        group_id = None
+                    if not (group_id or reply_id):
+                        continue
                 with BACKGROUND_LOCK:
-                    pending[chat] = {"customerId": group_id or reply_id, "groupCustomerId": group_id,
-                                     "groupCustomer": customer, "groupAdviser": adviser, "queuedAt": queued_at,
-                                     "formerGroupId": f"uia:{owner_alias}:{customer['alias']}" if customer else None,
-                                     "replyCustomerId": reply_id, "eventId": event, "message": text,
-                                     "lastTextHash": text_hash, "conversation": row.get("context", []) if reply_id else []}
+                    item = {"customerId": group_id or reply_id, "groupCustomerId": group_id,
+                            "groupCustomer": customer if group_id else None, "groupAdviser": adviser if group_id else None,
+                            "queuedAt": queued_at, "formerGroupId": f"uia:{owner_alias}:{customer['alias']}" if group_id else None,
+                            "replyCustomerId": reply_id, "eventId": event, "message": text,
+                            "lastTextHash": text_hash, "conversation": row.get("context", []) if reply_id else []}
+                    if group_id and (first or stamp < inbox["started"]):
+                        item["groupEligible"] = True
+                    pending[chat] = item
+        with BACKGROUND_LOCK:
+            inbox.pop("needsScan", None)
 
 
 def monitor_background_inbox(stop):
@@ -3660,13 +3777,17 @@ def next_background_message(revision):
         if AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set() or WORKBENCH_EXIT.is_set():
             return None
         profile = history_profile()
+        if not profile:
+            return None
         settings = read_settings()
-        if not profile or automation_revision(settings) != revision:
+        if automation_revision(settings) != revision:
             return None
         with BACKGROUND_LOCK:
             inbox = BACKGROUND_INBOX
             if inbox.get("readError"):
                 raise AppError(inbox["readError"], 503)
+            if inbox.get("needsScan"):
+                raise AppError("微信恢复连接后正在重新核对待处理会话。", 503)
             if inbox["revision"] != (revision, profile):
                 return None
             sessions = inbox.get("sessions", [])
@@ -3724,6 +3845,18 @@ def update_background_message(value, request_focus=False, defer=False):
     return {"ok": True}
 
 
+def pending_group(revision, event, customer_id):
+    # The caller holds BACKGROUND_LOCK while checking the pending event.
+    if BACKGROUND_INBOX["revision"] != (revision, history_profile()):
+        return None
+    return next((item for item in BACKGROUND_INBOX["pending"].values() if item.get("groupEligible")
+                 and item["groupCustomerId"] == customer_id and item["eventId"] == event), None)
+
+
+def group_plan_receipt(revision, event, customer):
+    return hashlib.sha256(f"group\n{revision}\n{event}\n{customer}".encode()).hexdigest()[:32]
+
+
 def build_group_plan(value):
     if AUTOMATION_PAUSED.is_set():
         return {"plan": None}
@@ -3735,26 +3868,23 @@ def build_group_plan(value):
         return {"plan": None}
     message = text_field(value.get("message", ""), 2800, "客户消息", True)
     with BACKGROUND_LOCK:
-        if BACKGROUND_INBOX["revision"] != (revision, history_profile()):
+        item = pending_group(revision, value.get("eventId"), identifier)
+        if item is None or item["message"] != message:
             return {"plan": None}
-        item = next((item for item in BACKGROUND_INBOX["pending"].values() if
-            item.get("groupEligible") and item["groupCustomerId"] == identifier
-            and item["eventId"] == value.get("eventId") and item["message"] == message
-        ), None)
-        if item is None:
-            return {"plan": None}
-    receipt = secrets.token_hex(8)
+    receipt = group_plan_receipt(revision, item["eventId"], identifier)
     base_name = " ".join(group["name"].replace("{客户}", item["groupCustomer"]["name"]).split())
     group_name = f"{base_name[:24]}-{receipt[:6]}"
     with BACKGROUND_LOCK, closing(database()) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
-        if (AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set() or BACKGROUND_INBOX.get("readError")
-                or not any(queued is item for queued in BACKGROUND_INBOX["pending"].values())
+        if (WORKBENCH_EXIT.is_set() or AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set()
+                or BACKGROUND_INBOX.get("readError") or BACKGROUND_INBOX.get("needsScan")
+                or pending_group(revision, value.get("eventId"), identifier) is not item
                 or automation_revision(read_settings()) != revision
                 or existing_group_job(connection, identifier, item["formerGroupId"])):
             return {"plan": None}
         cursor = connection.execute(
-            "INSERT INTO group_jobs VALUES (?, ?, ?, 'reserved') ON CONFLICT(customer_id) DO NOTHING",
+            "INSERT INTO group_jobs VALUES (?, ?, ?, 'prepared') ON CONFLICT(customer_id) DO UPDATE SET "
+            "id=excluded.id, group_name=excluded.group_name WHERE group_jobs.state='prepared'",
             (receipt, identifier, group_name),
         )
         if not cursor.rowcount:
@@ -3763,16 +3893,38 @@ def build_group_plan(value):
                      "adviserId": item["groupAdviser"]["id"]}}
 
 
+def begin_group_creation(value):
+    receipt = text_field(value.get("id", ""), 40, "建群回执", True)
+    customer = text_field(value.get("customerId", ""), 128, "客户编号", True)
+    revision = value.get("revision")
+    with BACKGROUND_LOCK, closing(database()) as connection, connection:
+        settings = read_settings()
+        if (WORKBENCH_EXIT.is_set() or AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set()
+                or BACKGROUND_INBOX.get("needsScan") or BACKGROUND_INBOX.get("readError")
+                or STATUS_CACHE[1].get("connectionChecking", True)
+                or request_account() is not ACTIVE_ACCOUNT or not settings["group"]["enabled"]
+                or automation_revision(settings) != revision):
+            return {"allowed": False}
+        item = pending_group(revision, value.get("eventId"), customer)
+        if item is None or receipt != group_plan_receipt(revision, item["eventId"], customer):
+            return {"allowed": False}
+        claimed = connection.execute(
+            "UPDATE group_jobs SET state='creating' WHERE id=? AND customer_id=? AND state='prepared'", (receipt, customer))
+        return {"allowed": bool(claimed.rowcount)}
+
+
 def finish_group_plan(value):
     receipt = text_field(value.get("id", ""), 40, "建群回执", True)
     state = value.get("state")
-    if state not in ("created", "welcomed", "completed", "uncertain", "welcomeFailed", "renameFailed", "cancelled"):
+    if state not in ("created", "welcomed", "completed", "uncertain", "welcomeFailed", "renameFailed", "cancelled", "notStarted"):
         raise AppError("建群任务状态无效。")
     with closing(database()) as connection:
         row = connection.execute("SELECT group_name, state FROM group_jobs WHERE id=?", (receipt,)).fetchone()
     if not row:
         raise AppError("找不到该建群任务。", 404)
     if state == "created":
+        if row["state"] not in ("creating", "reserved"):
+            return {"ok": True}
         members = value.get("members")
         if not isinstance(members, list) or len(members) != 3:
             raise AppError("需要确认三位群成员后才能记录成功。")
@@ -3786,7 +3938,9 @@ def finish_group_plan(value):
         })
     with closing(database()) as connection, connection:
         if state == "cancelled":
-            connection.execute("DELETE FROM group_jobs WHERE id=? AND state='reserved'", (receipt,))
+            connection.execute("DELETE FROM group_jobs WHERE id=? AND state IN ('prepared', 'reserved')", (receipt,))
+        elif state == "notStarted":
+            connection.execute("DELETE FROM group_jobs WHERE id=? AND state='creating'", (receipt,))
         elif state in ("welcomed", "completed", "welcomeFailed", "renameFailed"):
             if state == "completed" and value.get("actualGroupName") is not None and value["actualGroupName"] != row["group_name"]:
                 raise AppError("微信显示的群名与本次设置不一致。", 409)
@@ -3803,7 +3957,8 @@ def finish_group_plan(value):
                 connection.execute("UPDATE operation_records SET details=json_set(details, '$.groupName', ?) "
                                    "WHERE kind='group' AND receipt_id=?", (row["group_name"], receipt))
         else:
-            connection.execute("UPDATE group_jobs SET state=? WHERE id=? AND state='reserved'", (state, receipt))
+            connection.execute("UPDATE group_jobs SET state=? WHERE id=? AND state IN ('creating', 'reserved')",
+                               (state, receipt))
     return {"ok": True}
 
 
@@ -3908,8 +4063,7 @@ def build_reply_plan(value):
                     held = lookup_registered and connection.execute("SELECT 1 FROM reply_holds WHERE id=?", (event,)).fetchone()
                     if not held:
                         if pending_reply(revision, event, identifier) is item:
-                            if retryable_model_error(error) and "replyRetryAt" not in item:
-                                item["replyRetryAt"] = time.monotonic() + BACKGROUND_MODEL_RETRY_DELAY
+                            if defer_background_model(item, "reply", error):
                                 return {"plan": None, "retry": True}
                             report_automation_status({"kind": "reply", "state": "error"})
                         return {"plan": None}
@@ -3941,7 +4095,9 @@ def begin_reply_delivery(value):
             or automation_revision(settings) != revision):
         return {"allowed": False}
     with BACKGROUND_LOCK, closing(database()) as connection, connection:
-        if BACKGROUND_INBOX.get("readError"):
+        if (BACKGROUND_INBOX.get("readError") or BACKGROUND_INBOX.get("needsScan")
+                or STATUS_CACHE[1].get("connectionChecking", True) or request_account() is not ACTIVE_ACCOUNT
+                or AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set() or WORKBENCH_EXIT.is_set()):
             return {"allowed": False}
         if pending_reply(revision, identifier) is None:
             held = connection.execute("SELECT 1 FROM reply_holds WHERE id=? AND revision=? AND profile=?",
@@ -3999,7 +4155,6 @@ def prepare_managed_bridge(stop):
     if not repository or not SDK.is_file():
         return True
     destination = release_update.update_dir(APP_HOME) / "bridges" / release_update.BRIDGE_VERSION
-    SDK = destination / "WeChatBridge.dll"
     while not stop.is_set():
         try:
             release_update.install_bridge(repository, bundled, destination)
@@ -4011,6 +4166,7 @@ def prepare_managed_bridge(stop):
                     report_automation_status({"kind": kind, "state": "component_missing"})
             stop.wait(30)
         else:
+            SDK = destination / "WeChatBridge.dll"
             return True
     return False
 
@@ -4019,24 +4175,34 @@ def monitor_group_worker(stop, port):
     global SDK_CHILD
     child = None
     child_token = None
+    child_started = 0.0
     restart_after = 0.0
     try:
         if not prepare_managed_bridge(stop):
             return
         while not stop.wait(3):
-            read_account()
-            if child is not None and child.poll() is None:
-                continue
-            if child is not None:
-                failed = child.returncode != 0 and child_token == GROUP_WORKER_TOKEN
-                forget_local_process(child)
-                child = None
-                restart_after = time.monotonic() + (15 if failed else 0)
-            if AUTOMATION_PAUSED.is_set():
-                restart_after = 0.0
-                continue
             options = None
             try:
+                read_account()
+                if child is not None and child.poll() is None:
+                    with AUTOMATION_LOCK:
+                        last_heartbeat = max((child_started, *(stamp for _, stamp in AUTOMATION_STATUS.values())))
+                    if time.monotonic() - last_heartbeat >= AUTOMATION_STALL_SECONDS:
+                        print("WeChat receiver monitor: worker heartbeat expired.", file=sys.stderr)
+                        child.terminate()
+                    continue
+                if child is not None:
+                    failed = child.returncode != 0 and child_token == GROUP_WORKER_TOKEN
+                    forget_local_process(child)
+                    if SDK_CHILD is child:
+                        SDK_CHILD = None
+                    child = None
+                    restart_after = time.monotonic() + (15 if failed else 0)
+                if AUTOMATION_PAUSED.is_set():
+                    restart_after = 0.0
+                    continue
+                if MOMENTS_DESKTOP_REQUESTED.is_set():
+                    continue
                 options = group_runtime()
                 runtime_present = SDK.is_file() and DOTNET.is_file()
                 for kind in ("reply", "group"):
@@ -4046,16 +4212,20 @@ def monitor_group_worker(stop, port):
                         report_automation_status({"kind": kind, "state": "configuration_required"})
                     elif not runtime_present:
                         report_automation_status({"kind": kind, "state": "component_missing"})
-                if options["ready"] and runtime_present and time.monotonic() >= restart_after:
-                    env = os.environ.copy()
-                    env.pop("WECHAT_AI_API_KEY", None)
-                    env.pop("WECHAT_UPDATE_GITHUB_TOKEN", None)
-                    child_token = GROUP_WORKER_TOKEN
-                    env["WECHAT_GROUP_WORKER_TOKEN"] = child_token
-                    env.setdefault("WECHAT_ASSISTANT_WORKER_TRACE", str(DATA / "automation-worker.log"))
-                    with SDK_WINDOW_LOCK:
+                if (options["ready"] and runtime_present and time.monotonic() >= restart_after
+                        and SDK_WINDOW_LOCK.acquire(blocking=False)):
+                    try:
                         if stop.is_set():
                             return
+                        options = group_runtime()
+                        if not options["ready"]:
+                            continue
+                        env = os.environ.copy()
+                        env.pop("WECHAT_AI_API_KEY", None)
+                        env.pop("WECHAT_UPDATE_GITHUB_TOKEN", None)
+                        child_token = GROUP_WORKER_TOKEN
+                        env["WECHAT_GROUP_WORKER_TOKEN"] = child_token
+                        env.setdefault("WECHAT_ASSISTANT_WORKER_TRACE", str(DATA / "automation-worker.log"))
                         current_states = read_automation_status()
                         for kind in ("reply", "group"):
                             if options[kind + "Ready"] and current_states[kind] not in ("paused", "disconnected"):
@@ -4063,10 +4233,14 @@ def monitor_group_worker(stop, port):
                         child = start_local_process([str(DOTNET), str(SDK), "--background-worker", str(port)], desktop_control=True,
                                                  cwd=APP_HOME, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        child_started = time.monotonic()
                         SDK_CHILD = child
-            except (AppError, OSError, sqlite3.Error):
+                    finally:
+                        SDK_WINDOW_LOCK.release()
+            except (AppError, OSError, ValueError, sqlite3.Error) as error:
+                print(f"WeChat receiver monitor: {type(error).__name__}", file=sys.stderr)
                 for kind in ("reply", "group"):
-                    if options is None or options[kind + "Enabled"]:
+                    if options is not None and options[kind + "Enabled"]:
                         report_automation_status({"kind": kind, "state": "error"})
     finally:
         if child is not None:
@@ -4078,6 +4252,8 @@ def monitor_group_worker(stop, port):
                 child.wait(timeout=3)
             finally:
                 forget_local_process(child)
+                if SDK_CHILD is child:
+                    SDK_CHILD = None
 
 
 def history_learning_settings():
@@ -4736,11 +4912,11 @@ class Handler(BaseHTTPRequestHandler):
             if not secrets.compare_digest(supplied.encode("utf-8"), GROUP_WORKER_TOKEN.encode("ascii")):
                 raise AppError("仅供本机微信执行器调用。", 403)
             if method == "GET" and path == "/api/group-worker/config":
-                return self.reply(group_runtime(param("resolve") == "1"))
+                return self.reply(group_runtime(param("resolve") == "1", param("event") or None, param("resume") == "1"))
             if method == "GET" and path == "/api/group-worker/background-message":
                 candidate = next_background_message(param("revision"))
                 private_fields = {"conversation", "groupCustomer", "formerGroupId", "queuedAt", "dispatched",
-                                  "groupRetryAt", "replyRetryAt"}
+                                  "groupRetryAt", "replyRetryAt", "groupRetries", "replyRetries"}
                 return self.reply({key: value for key, value in candidate.items() if key not in private_fields} if candidate else None)
             if method == "POST" and path == "/api/group-worker/background-focus":
                 return self.reply(update_background_message(self.payload(), request_focus=True))
@@ -4764,6 +4940,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(finish_reply_plan(self.payload()))
             if method == "POST" and path == "/api/group-worker/plan":
                 return self.reply(build_group_plan(self.payload()))
+            if method == "POST" and path == "/api/group-worker/group-start":
+                return self.reply(begin_group_creation(self.payload()))
             if method == "POST" and path == "/api/group-worker/result":
                 return self.reply(finish_group_plan(self.payload()))
             raise AppError("接口不存在。", 404)

@@ -28,16 +28,20 @@ internal static class MomentsPublisher
     {
         Console.InputEncoding = new UTF8Encoding(false);
         Console.OutputEncoding = new UTF8Encoding(false);
-        bool like = args.Length == 3 && args[1] == "like";
-        bool scanLikes = args.Length == 3 && args[1] == "scan-likes";
+        bool hasArguments = args.Length == 3 || args.Length == 4;
+        bool like = hasArguments && args[1] == "like";
+        bool scanLikes = hasArguments && args[1] == "scan-likes";
         try
         {
             if (!SetProcessDpiAwarenessContext(new IntPtr(-4)))
                 SetProcessDPIAware();
             stage = "account";
-            if (args.Length != 3 || !int.TryParse(args[0], out client) || string.IsNullOrWhiteSpace(args[2])
+            if (!hasArguments || !int.TryParse(args[0], out client) || client <= 0 || string.IsNullOrWhiteSpace(args[2])
                 || (!like && !scanLikes && args[1] != "private" && args[1] != "public" && args[1] != "export" && args[1] != "open"))
                 throw new InvalidOperationException();
+            long preferredWindow = 0;
+            if (args.Length == 4 && (!long.TryParse(args[3], out preferredWindow) || preferredWindow <= 0))
+                throw new InvalidOperationException("Invalid confirmed WeChat window.");
             var inputs = new List<string>();
             for (string line = Console.ReadLine(); line != null; line = Console.ReadLine())
                 inputs.Add(Decode(line));
@@ -48,7 +52,7 @@ internal static class MomentsPublisher
                     throw new InvalidOperationException();
                 try
                 {
-                    var root = OpenClient(args[2]);
+                    var root = OpenClient(args[2], new IntPtr(preferredWindow));
                     if (args[1] == "export")
                         ExportMedia(root, inputs);
                     else if (args[1] == "open")
@@ -103,18 +107,27 @@ internal static class MomentsPublisher
         return Encoding.UTF8.GetString(Convert.FromBase64String((encoded ?? "").TrimStart('\ufeff')));
     }
 
-    private static AutomationElement OpenClient(string expectedName)
+    private static AutomationElement OpenClient(string expectedName, IntPtr preferredWindow)
     {
+        stage = "account";
         using (Process process = Process.GetProcessById(client))
         {
-            stage = "account";
-            if (process.ProcessName != "Weixin" && process.ProcessName != "WeChat")
+            if (!string.Equals(process.ProcessName, "Weixin", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(process.ProcessName, "WeChat", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException();
-            IntPtr[] candidates = ClientWindows(false).Where(window => RootMain(window) != null).ToArray();
-            if (candidates.Length != 1)
-                throw new InvalidOperationException("There must be one verified WeChat main window.");
-            IntPtr main = candidates[0];
-            VerifyAccount(main, expectedName);
+            IntPtr main = preferredWindow;
+            if (main == IntPtr.Zero)
+            {
+                IntPtr[] candidates = ClientWindows(false).Where(window => RootMain(window) != null).ToArray();
+                if (candidates.Length != 1)
+                    throw new InvalidOperationException("There must be one verified WeChat main window.");
+                main = candidates[0];
+            }
+            if (Owner(main) != client || WindowClass(main) != "mmui::MainWindow")
+                throw new InvalidOperationException("The confirmed WeChat main window has changed.");
+            bool canReadProfile = IsWindowVisible(main) && !IsIconic(main);
+            if (canReadProfile)
+                VerifyAccount(main, expectedName);
             stage = "busy";
             if (ClientWindows().Any(window =>
                     WindowClass(window) == "#32770" || IsEditor(AutomationElement.FromHandle(window))))
@@ -122,7 +135,8 @@ internal static class MomentsPublisher
             stage = "input_active";
             WaitUntilIdle();
             stage = "account";
-            VerifyAccount(main, expectedName);
+            if (canReadProfile)
+                VerifyAccount(main, expectedName);
             stage = "foreground";
             Activate(main);
             stage = "account";
@@ -569,15 +583,29 @@ internal static class MomentsPublisher
         var active = VerifiedSourceChat(root, name);
         if (active != null)
             return active;
-        var sessions = Find(root, AutomationElement.AutomationIdProperty, "session_list");
-        if (sessions == null || sessions.Current.IsOffscreen)
+        Func<AutomationElement> visibleSessions = () =>
         {
-            Click(Wait(() => Named(root, ControlType.Button, "微信"), 4));
-            sessions = Wait(() =>
+            var list = Find(root, AutomationElement.AutomationIdProperty, "session_list");
+            return list != null && !list.Current.IsOffscreen ? list : null;
+        };
+        var sessions = visibleSessions();
+        if (sessions == null)
+        {
+            var back = root.FindFirst(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                new PropertyCondition(AutomationElement.ClassNameProperty, "mmui::ChatBackwardView"),
+                new PropertyCondition(AutomationElement.AutomationIdProperty, "button")));
+            if (back != null && back.Current.IsEnabled && !back.Current.IsOffscreen)
             {
-                var list = Find(root, AutomationElement.AutomationIdProperty, "session_list");
-                return list != null && !list.Current.IsOffscreen ? list : null;
-            }, 4);
+                Click(back);
+                sessions = Wait(visibleSessions, 3);
+            }
+        }
+        if (sessions == null)
+        {
+            Click(Wait(() => Named(root, ControlType.Button, "微信") ?? Named(root, ControlType.Button, "聊天")
+                ?? Named(root, ControlType.Button, "Chats") ?? Named(root, ControlType.Button, "WeChat"), 4));
+            sessions = Wait(visibleSessions, 4);
         }
         if (sessions == null)
             throw new InvalidOperationException("Cannot identify the WeChat conversation list.");

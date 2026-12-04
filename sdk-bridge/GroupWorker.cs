@@ -28,7 +28,7 @@ internal static class GroupWorker
     private sealed record Config(bool Enabled, bool Ready, bool GroupReady, bool ReplyReady,
         string Revision, string OwnerAlias, Assignment[] Customers, Contact[] ReplyTargets,
         string[]? ReplyTags, string? ReplyTagRule, bool BackgroundReceive, int? WeChatProcessId, bool ConnectionChecking,
-        long? WeChatWindowHandle);
+        long? WeChatWindowHandle, bool GroupMayFinish, bool ReplyMayFinish);
     private sealed record Candidate(string CustomerId, string EventId, string Message, string LastTextHash,
         string? GroupCustomerId = null, string? ReplyCustomerId = null,
         string? HoldText = null, bool ResumeReply = false);
@@ -292,7 +292,15 @@ internal static class GroupWorker
         }
         setStage("resolve-contacts");
         Config? resolved;
-        try { resolved = await ReadWorkerState<Config>(api, "config?resolve=1", stopping); }
+        var lookup = "config?resolve=1&event=" + Uri.EscapeDataString(incoming.EventId);
+        if (incoming.ResumeReply) lookup += "&resume=1";
+        try { resolved = await ReadWorkerState<Config>(api, lookup, stopping); }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.UnprocessableEntity)
+        {
+            TraceWorkerError("resolve-contacts", error);
+            await DeferBackgroundMessage(api, config, incoming, "reply", "contact_retrying");
+            return false;
+        }
         catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict)
         {
             TraceWorkerError("resolve-contacts", error);
@@ -360,11 +368,16 @@ internal static class GroupWorker
                 await SetStates(api, config, "wechat_checking");
                 return false;
             }
-            await Post(api, "background-defer", new { incoming.CustomerId, incoming.EventId, incoming.ResumeReply, config.Revision });
-            await Post(api, "state", new { kind, state = WeChatWindows.IsForeground(wechatProcess)
-                ? "contact_retrying" : "reply_pending" });
+            await DeferBackgroundMessage(api, config, incoming, kind,
+                WeChatWindows.IsForeground(wechatProcess) ? "contact_retrying" : "reply_pending");
             return false;
         }
+    }
+
+    private static async Task DeferBackgroundMessage(HttpClient api, Config config, Candidate incoming, string kind, string state)
+    {
+        await Post(api, "background-defer", new { incoming.CustomerId, incoming.EventId, incoming.ResumeReply, config.Revision });
+        await Post(api, "state", new { kind, state });
     }
 
     private static bool WorkbenchInterrupted(Exception error, CancellationToken stopping) =>
@@ -406,10 +419,12 @@ internal static class GroupWorker
         }
     }
 
-    private static async Task<bool> StillCurrent(HttpClient api, string revision, CancellationToken stopping = default)
+    private static async Task<bool> StillCurrent(HttpClient api, string revision, CancellationToken stopping = default,
+        string? finishing = null)
     {
         var state = await ReadWorkerState<Config>(api, "config", stopping);
-        return state is { Ready: true, ConnectionChecking: false } && state.Revision == revision;
+        return state is { ConnectionChecking: false } && state.Revision == revision
+            && (state.Ready || finishing == "group" && state.GroupMayFinish || finishing == "reply" && state.ReplyMayFinish);
     }
 
     private static async Task Post(HttpClient api, string path, object data)
@@ -529,6 +544,8 @@ internal static class GroupWorker
         if (responsePlan.Retry) return false;
         var plan = responsePlan.Plan;
         if (plan is null) return true;
+        if (config.BackgroundReceive && !await StillCurrent(api, config.Revision, stopping))
+            return false;
         if (wechatProcess is int processId && !WeChatWindows.IsForeground(processId)
             && !WeChatWindows.TryFocusLoggedIn(processId, config.WeChatWindowHandle))
         {
@@ -550,6 +567,7 @@ internal static class GroupWorker
             }
             if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision))
             {
+                if (config.BackgroundReceive) return false;
                 await Acknowledge("cancelled");
                 return true;
             }
@@ -560,12 +578,17 @@ internal static class GroupWorker
                 return true;
             }
             var matchesIncoming = await IsReplyAnchor(client, target, incoming);
-            if (!matchesIncoming || stopping.IsCancellationRequested
-                || !await StillCurrent(api, config.Revision))
+            if (!matchesIncoming)
             {
                 TraceWorker($"Reply skipped (same incoming={matchesIncoming}, stopping={stopping.IsCancellationRequested}).");
                 if (config.BackgroundReceive && !WeChatWindows.IsForeground(wechatProcess))
                     return false;
+                await Acknowledge("cancelled");
+                return true;
+            }
+            if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision))
+            {
+                if (config.BackgroundReceive) return false;
                 await Acknowledge("cancelled");
                 return true;
             }
@@ -595,7 +618,7 @@ internal static class GroupWorker
                 if (File.Exists(imagePath) && Path.GetFileName(Path.GetDirectoryName(imagePath)) == "knowledge-images"
                     && Path.GetExtension(imagePath) is (".jpg" or ".jpeg" or ".png")
                     && sent is { MessageType: MessageType.文字, Who: "我" } && sent.Message.Trim() == plan.Text
-                    && !stopping.IsCancellationRequested && await StillCurrent(api, config.Revision)
+                    && !stopping.IsCancellationRequested && await StillCurrent(api, config.Revision, stopping, finishing: "reply")
                     && await client.GetOnlyTitle() == target.Name)
                 {
                     try
@@ -735,6 +758,8 @@ internal static class GroupWorker
         if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision))
         {
             await Result(api, plan, "cancelled");
+            if (config.BackgroundReceive)
+                throw new OperationCanceledException("WeChat window use is temporarily suspended.");
             return true;
         }
 
@@ -744,6 +769,8 @@ internal static class GroupWorker
             return true;
         }
         var creationAttempted = false;
+        var creationGranted = false;
+        var interrupted = false;
         try
         {
             await CreateGroupAndWelcome(client, target.Name, adviser.Name, plan.GroupName, plan.Welcome,
@@ -753,12 +780,30 @@ internal static class GroupWorker
                     await VerifyContact(client, target);
                     return !config.BackgroundReceive || await IsLatestIncoming(client, target, incoming);
                 },
-                () => stopping.IsCancellationRequested ? Task.FromResult(false) : StillCurrent(api, config.Revision),
+                async () =>
+                {
+                    var mayContinue = !stopping.IsCancellationRequested && await StillCurrent(api, config.Revision,
+                        stopping, finishing: creationGranted ? "group" : null);
+                    interrupted |= !mayContinue;
+                    return mayContinue;
+                },
                 step =>
                 {
-                    creationAttempted |= step.State != "cancelled";
+                    creationAttempted |= step.State is not ("cancelled" or "notStarted");
                     return Result(api, plan, step.State, step.Members, step.GroupName);
+                },
+                async () =>
+                {
+                    using var startResponse = await SendJson(api, "group-start",
+                        new { plan.Id, incoming.CustomerId, incoming.EventId, config.Revision }, stopping);
+                    startResponse.EnsureSuccessStatusCode();
+                    var grant = await startResponse.Content.ReadFromJsonAsync<FocusDecision>(cancellationToken: stopping);
+                    if (grant?.Allowed != true)
+                        throw new OperationCanceledException("The group creation window is no longer available.");
+                    creationGranted = true;
                 });
+            if (config.BackgroundReceive && interrupted && !creationAttempted)
+                throw new OperationCanceledException("WeChat window use is temporarily suspended.");
         }
         catch (Exception error) when (config.BackgroundReceive && creationAttempted && DesktopInterrupted(error, stopping))
         {
@@ -769,9 +814,10 @@ internal static class GroupWorker
 
     internal static async Task CreateGroupAndWelcome(WeChatClient client, string customer, string adviser,
         string requestedName, string welcome, Func<Task<bool>> prepareContacts, Func<Task<bool>> mayContinue,
-        Func<GroupProgress, Task> report)
+        Func<GroupProgress, Task> report, Func<Task>? beginCreation = null)
     {
         var listenerPaused = false;
+        var actionGranted = false;
         var actionStarted = false;
         var created = false;
         var welcomeSent = false;
@@ -789,6 +835,14 @@ internal static class GroupWorker
                 throw new InvalidOperationException("The active conversation could not be verified.");
 
             SupperMouseKey.CheckDesktopInput();
+            if (beginCreation is not null)
+            {
+                await beginCreation();
+                actionGranted = true;
+                if (await client.GetOnlyTitle() != customer)
+                    throw new OperationCanceledException("The active conversation changed before group creation.");
+                SupperMouseKey.CheckDesktopInput();
+            }
             actionStarted = true;
             var create = await client.CreateOwnerChatGroup("", "", [adviser]);
             if (!create.Success) throw new InvalidOperationException("Group creation not confirmed.");
@@ -838,7 +892,8 @@ internal static class GroupWorker
         }
         catch
         {
-            await report(new(welcomeSent ? "renameFailed" : created ? "welcomeFailed" : actionStarted ? "uncertain" : "cancelled"));
+            await report(new(welcomeSent ? "renameFailed" : created ? "welcomeFailed" : actionStarted ? "uncertain"
+                : actionGranted ? "notStarted" : "cancelled"));
             throw;
         }
         finally
