@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -75,6 +76,8 @@ internal static class Launcher
 internal sealed class WorkbenchWindow : RoundedWindow
 {
     private const string AppName = "微信客服助手";
+    private const int GetIcon = 0x007f;
+    private const int SetIcon = 0x0080;
     private readonly Uri address;
     private readonly string profileDirectory;
     private readonly Process launcher;
@@ -83,6 +86,9 @@ internal sealed class WorkbenchWindow : RoundedWindow
     private readonly Label status = new Label();
     private readonly Button action = new Button();
     private readonly NotifyIcon tray = new NotifyIcon();
+    private readonly Icon appIcon;
+    private readonly Icon smallWindowIcon;
+    private readonly Icon largeWindowIcon;
     private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
     private readonly System.Windows.Forms.Timer activationTimer = new System.Windows.Forms.Timer();
     private readonly ToolStripMenuItem exitItem;
@@ -96,7 +102,12 @@ internal sealed class WorkbenchWindow : RoundedWindow
         profileDirectory = Path.Combine(home, "data", "desktop-webview");
         this.launcher = launcher;
         Text = AppName;
-        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        ShowInTaskbar = true;
+        appIcon = LoadAppIcon(home);
+        Icon = appIcon ?? SystemIcons.Application;
+        smallWindowIcon = new Icon(Icon, SystemInformation.SmallIconSize);
+        largeWindowIcon = new Icon(Icon, SystemInformation.IconSize);
+        if (IsHandleCreated) PublishWindowIcons();
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(420, 400);
         ClientSize = new Size(1200, 800);
@@ -138,7 +149,7 @@ internal sealed class WorkbenchWindow : RoundedWindow
         trayMenu.Items.Add("打开", null, (sender, args) => RestoreWindow());
         exitItem = (ToolStripMenuItem)trayMenu.Items.Add("退出", null, ExitFromTray);
         tray.Text = AppName;
-        tray.Icon = Icon ?? SystemIcons.Application;
+        tray.Icon = Icon;
         tray.ContextMenuStrip = trayMenu;
         tray.MouseClick += (sender, args) =>
         {
@@ -152,6 +163,40 @@ internal sealed class WorkbenchWindow : RoundedWindow
         };
         activationTimer.Start();
         Shown += async (sender, args) => await OpenWorkbench();
+    }
+
+    private static Icon LoadAppIcon(string home)
+    {
+        try { return new Icon(Path.Combine(home, "WeChatAssistant.ico")); }
+        catch (IOException) { }
+        catch (ArgumentException) { }
+        return System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+    private void PublishWindowIcons()
+    {
+        SendMessage(Handle, SetIcon, IntPtr.Zero, smallWindowIcon.Handle);
+        SendMessage(Handle, SetIcon, new IntPtr(1), largeWindowIcon.Handle);
+    }
+
+    protected override void OnHandleCreated(EventArgs args)
+    {
+        base.OnHandleCreated(args);
+        if (largeWindowIcon != null) PublishWindowIcons();
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg == GetIcon && largeWindowIcon != null)
+        {
+            // Explorer asks the custom-frame window directly for its taskbar icon.
+            message.Result = (message.WParam == new IntPtr(1) ? largeWindowIcon : smallWindowIcon).Handle;
+            return;
+        }
+        base.WndProc(ref message);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs args)
@@ -174,6 +219,12 @@ internal sealed class WorkbenchWindow : RoundedWindow
             trayMenu.Dispose();
         }
         base.Dispose(disposing);
+        if (disposing)
+        {
+            if (smallWindowIcon != null) smallWindowIcon.Dispose();
+            if (largeWindowIcon != null) largeWindowIcon.Dispose();
+            if (appIcon != null) appIcon.Dispose();
+        }
     }
 
     private void RestoreWindow()

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
@@ -24,7 +25,7 @@ internal static class GroupWorker
 
     private sealed record Config(bool Enabled, bool Ready, bool GroupReady, bool ReplyReady,
         string Revision, string OwnerAlias, Assignment[] Customers, Contact[] ReplyTargets,
-        string[]? ReplyTags, string? ReplyTagRule, bool BackgroundReceive);
+        string[]? ReplyTags, string? ReplyTagRule, bool BackgroundReceive, int? WeChatProcessId, bool ConnectionChecking);
     private sealed record Candidate(string CustomerId, string EventId, string Message, string LastTextHash,
         string? GroupCustomerId = null, string? ReplyCustomerId = null, bool FocusAttempted = false,
         string? HoldText = null, bool ResumeReply = false);
@@ -32,20 +33,21 @@ internal static class GroupWorker
     private sealed record DeliveryDecision(bool Allowed, string? ImagePath);
     private sealed record ReplyRecovery(string ContactId, string TextSha256, long ExpiresAt);
     private sealed record ReplyPlan(string Id, string Text);
-    private sealed record ReplyDecision(ReplyPlan? Plan);
+    private sealed record ReplyDecision(ReplyPlan? Plan, bool Retry = false);
     private sealed record HoldDecision(string? Text);
     private sealed record Plan(string Id, string GroupName, string Welcome, string AdviserId);
     private sealed record Decision(Plan? Plan);
     internal sealed record GroupProgress(string State, string[]? Members = null, string? GroupName = null);
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
     private const int ContextMessages = 4;
+    private static readonly TimeSpan BackgroundPollInterval = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan LookupNoticeDelay = TimeSpan.FromSeconds(6);
 
     public static async Task<int> Run(int port, bool background = false)
     {
         var token = Environment.GetEnvironmentVariable("WECHAT_GROUP_WORKER_TOKEN");
         if (string.IsNullOrWhiteSpace(token) || port is < 1 or > 65535) return 1;
-        using var api = new HttpClient
+        using var api = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
         {
             BaseAddress = new Uri($"http://127.0.0.1:{port}/api/group-worker/"),
             Timeout = TimeSpan.FromSeconds(85)
@@ -56,7 +58,7 @@ internal static class GroupWorker
         var stage = "read-config";
         try
         {
-            config = await api.GetFromJsonAsync<Config>("config");
+            config = await ReadWorkerState<Config>(api, "config", stopping.Token);
             if (config is not { Ready: true } || config.BackgroundReceive != background) return 0;
             if (background)
             {
@@ -219,19 +221,42 @@ internal static class GroupWorker
     private static async Task<int> RunBackground(HttpClient api, Config config, CancellationToken stopping,
         Action<string> setStage)
     {
-        while (await StillCurrent(api, config.Revision))
+        while (await ReadWorkerState<Config>(api, "config", stopping) is { Ready: true } current &&
+               current.Revision == config.Revision)
         {
-            setStage("detect-wechat");
-            var processId = WeChatWindows.LoggedInProcess();
-            if (processId is not int wechatProcess)
+            if (current.ConnectionChecking)
             {
-                await SetStates(api, config, "disconnected");
-                return 0;
+                await SetStates(api, config, "wechat_checking");
+                await Task.Delay(BackgroundPollInterval, stopping);
+                continue;
             }
 
             setStage("read-background-message");
-            var incoming = await api.GetFromJsonAsync<Candidate>(
-                "background-message?revision=" + config.Revision, stopping);
+            Candidate? incoming;
+            try
+            {
+                incoming = await ReadWorkerState<Candidate>(api, "background-message?revision=" + config.Revision, stopping);
+            }
+            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.ServiceUnavailable)
+            {
+                await SetStates(api, config, "receive_retrying");
+                await Task.Delay(BackgroundPollInterval, stopping);
+                continue;
+            }
+            if (incoming is null)
+            {
+                await SetStates(api, config, "background");
+                await Task.Delay(BackgroundPollInterval, stopping);
+                continue;
+            }
+
+            setStage("detect-wechat");
+            if (current.WeChatProcessId is not int wechatProcess || WeChatWindows.LoggedInProcess() != wechatProcess)
+            {
+                await SetStates(api, config, "wechat_checking");
+                await Task.Delay(BackgroundPollInterval, stopping);
+                continue;
+            }
             if (incoming is { FocusAttempted: false } && !WeChatWindows.IsForeground(wechatProcess))
             {
                 using var response = await SendJson(api, "background-focus",
@@ -242,9 +267,7 @@ internal static class GroupWorker
                     && !WeChatWindows.TryFocusLoggedIn(wechatProcess))
                     TraceWorker("Could not bring WeChat to the foreground; keeping the message pending.");
             }
-            if (incoming is null)
-                await SetStates(api, config, "background");
-            else if (!WeChatWindows.IsForeground(wechatProcess))
+            if (!WeChatWindows.IsForeground(wechatProcess))
             {
                 if (config.ReplyReady)
                     await Post(api, "state", new { kind = "reply", state = incoming.ReplyCustomerId is null
@@ -256,16 +279,21 @@ internal static class GroupWorker
             else
             {
                 setStage("resolve-contacts");
-                var resolved = await api.GetFromJsonAsync<Config>("config?resolve=1", stopping);
+                var resolved = await ReadWorkerState<Config>(api, "config?resolve=1", stopping);
                 if (resolved is not { Ready: true, BackgroundReceive: true } || resolved.Revision != config.Revision)
                     break;
-                if (!WeChatWindows.IsForeground(wechatProcess))
+                if (resolved.ConnectionChecking || resolved.WeChatProcessId != wechatProcess ||
+                    !WeChatWindows.IsForeground(wechatProcess))
                     continue;
                 var groupId = incoming.GroupCustomerId;
                 var replyId = incoming.ReplyCustomerId ?? (groupId is null ? incoming.CustomerId : null);
                 var assignment = resolved.Customers.SingleOrDefault(target => target.Id == groupId);
                 var contact = resolved.ReplyTargets.SingleOrDefault(target => target.Id == replyId);
-                if (assignment is null && contact is null) break;
+                if (assignment is null && contact is null)
+                {
+                    await Post(api, "background-ack", new { incoming.CustomerId, incoming.EventId });
+                    continue;
+                }
 
                 SupperMouseKey.CanUseDesktopInput = () => WeChatWindows.IsForeground(wechatProcess);
                 setStage("connect-wechat");
@@ -273,15 +301,29 @@ internal static class GroupWorker
                 setStage("verify-wechat-account");
                 if (!string.Equals(session.Client.Alias, resolved.OwnerAlias, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("The local history account and current WeChat account do not match.");
-                var grouped = assignment is not null && await HandleCandidate(api, session.Client, resolved,
-                    incoming with { CustomerId = assignment.Id }, stopping);
+                var grouped = false;
+                if (assignment is not null)
+                {
+                    await Post(api, "state", new { kind = "group", state = "grouping" });
+                    grouped = await HandleCandidate(api, session.Client, resolved,
+                        incoming with { CustomerId = assignment.Id }, stopping);
+                }
                 setStage("verify-and-reply");
-                if (grouped || contact is null || await HandleReply(api, session.Client, resolved, contact,
-                        incoming with { CustomerId = contact.Id }, stopping, wechatProcess))
+                var complete = grouped || contact is null;
+                if (!complete && contact is not null)
+                {
+                    await Post(api, "state", new { kind = "reply", state = "replying" });
+                    complete = await HandleReply(api, session.Client, resolved, contact,
+                        incoming with { CustomerId = contact.Id }, stopping, wechatProcess);
+                }
+                if (complete)
+                {
                     await Post(api, "background-ack", new { incoming.CustomerId, incoming.EventId });
+                    continue;
+                }
             }
 
-            await Task.Delay(TimeSpan.FromSeconds(4), stopping);
+            await Task.Delay(BackgroundPollInterval, stopping);
         }
         await SetStates(api, config, "stopped");
         return 0;
@@ -301,10 +343,26 @@ internal static class GroupWorker
         && !string.IsNullOrWhiteSpace(message.Who) && message.Who is not ("我" or "系统")
         && !string.IsNullOrWhiteSpace(message.Message);
 
-    private static async Task<bool> StillCurrent(HttpClient api, string revision)
+    private static async Task<T?> ReadWorkerState<T>(HttpClient api, string path, CancellationToken stopping)
     {
-        var state = await api.GetFromJsonAsync<Config>("config");
-        return state is { Ready: true } && state.Revision == revision;
+        try
+        {
+            return await api.GetFromJsonAsync<T>(path, stopping);
+        }
+        catch (Exception error) when (!stopping.IsCancellationRequested &&
+            error is HttpRequestException { StatusCode: null } or IOException or
+                OperationCanceledException { InnerException: TimeoutException })
+        {
+            TraceWorker("Local workbench read interrupted; retrying.");
+            await Task.Delay(TimeSpan.FromSeconds(1), stopping);
+            return await api.GetFromJsonAsync<T>(path, stopping);
+        }
+    }
+
+    private static async Task<bool> StillCurrent(HttpClient api, string revision, CancellationToken stopping = default)
+    {
+        var state = await ReadWorkerState<Config>(api, "config", stopping);
+        return state is { Ready: true, ConnectionChecking: false } && state.Revision == revision;
     }
 
     private static async Task Post(HttpClient api, string path, object data)
@@ -406,7 +464,9 @@ internal static class GroupWorker
                 TraceWorker("Lookup notice deferred because the WeChat window lost focus.");
             }
         }
-        var plan = await planTask;
+        var responsePlan = await planTask;
+        if (responsePlan.Retry) return false;
+        var plan = responsePlan.Plan;
         if (plan is null) return true;
         if (wechatProcess is int processId && !WeChatWindows.IsForeground(processId)
             && !WeChatWindows.TryFocusLoggedIn(processId))
@@ -510,20 +570,20 @@ internal static class GroupWorker
         }
     }
 
-    private static async Task<ReplyPlan?> RequestReplyPlan(HttpClient api, Config config, Candidate incoming,
+    private static async Task<ReplyDecision> RequestReplyPlan(HttpClient api, Config config, Candidate incoming,
         CancellationToken stopping)
     {
         using var response = await SendJson(api, "reply-plan",
             new { incoming.CustomerId, incoming.EventId, incoming.Message, incoming.ResumeReply, config.Revision }, stopping);
         response.EnsureSuccessStatusCode();
-        return (await response.Content.ReadFromJsonAsync<ReplyDecision>(cancellationToken: stopping))?.Plan;
+        return await response.Content.ReadFromJsonAsync<ReplyDecision>(cancellationToken: stopping) ?? new(null);
     }
 
     private static Task AcknowledgeHold(HttpClient api, string id, string state) =>
         Post(api, "reply-hold-result", new { id, state, completedAt = DateTimeOffset.Now.ToString("O") });
 
     private static async Task<string?> TrySendLookupHold(HttpClient api, WeChatClient client, Config config,
-        Contact target, Candidate incoming, Task<ReplyPlan?> planTask, CancellationToken stopping)
+        Contact target, Candidate incoming, Task<ReplyDecision> planTask, CancellationToken stopping)
     {
         if (stopping.IsCancellationRequested || !WeChatWindows.IsForeground()) return null;
         using var response = await SendJson(api, "reply-hold",

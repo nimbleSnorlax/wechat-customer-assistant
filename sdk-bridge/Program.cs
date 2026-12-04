@@ -44,12 +44,7 @@ try
             await session.SearchContacts(args.Length == 2 ? args[1] : null)));
         return 0;
     }
-    var processes = WeChatWindows.LoggedInProcesses();
-    Console.WriteLine("WECHAT_RESULT " + JsonSerializer.Serialize(new
-    {
-        windows = processes.Length,
-        processId = processes.Length == 1 ? (int?)processes[0] : null
-    }));
+    Console.WriteLine("WECHAT_RESULT " + JsonSerializer.Serialize(WeChatWindows.ConnectionStatus()));
     return 0;
 }
 catch (Exception error)
@@ -61,6 +56,7 @@ catch (Exception error)
 
 internal static class WeChatWindows
 {
+    private sealed record ClientWindow(int ProcessId, IntPtr SignedIn, IntPtr InactiveMainWindow);
     private static readonly string[] ClientNames = ["Weixin", "WeChat"];
 
     private static bool IsClientName(string name) =>
@@ -235,24 +231,55 @@ internal static class WeChatWindows
         return processes.Length == 1 ? processes[0] : null;
     }
 
-    internal static int[] LoggedInProcesses()
+    internal static int[] LoggedInProcesses() => ClientWindows(includeInactive: false)
+        .Where(client => client.SignedIn != IntPtr.Zero).Select(client => client.ProcessId).ToArray();
+
+    internal static object ConnectionStatus()
+    {
+        var clients = ClientWindows(includeInactive: true);
+        var signedIn = clients.Where(client => client.SignedIn != IntPtr.Zero).ToArray();
+        var detected = signedIn.Length == 1 ? signedIn[0] : null;
+        return new
+        {
+            windows = signedIn.Length,
+            processId = detected?.ProcessId,
+            windowHandle = detected?.SignedIn.ToInt64(),
+            clientProcessIds = clients.Select(client => client.ProcessId).ToArray(),
+            inactiveMainWindows = clients.Where(client => client.InactiveMainWindow != IntPtr.Zero)
+                .Select(client => new { processId = client.ProcessId, windowHandle = client.InactiveMainWindow.ToInt64() })
+                .ToArray()
+        };
+    }
+
+    private static List<ClientWindow> ClientWindows(bool includeInactive)
     {
         using var automation = new UIA3Automation();
-        var processes = new List<int>();
+        var clients = new List<ClientWindow>();
         foreach (var process in ClientProcesses())
         {
             using (process)
             {
+                var signedIn = IntPtr.Zero;
+                var inactive = IntPtr.Zero;
                 try
                 {
-                    if (WeChatAction.FindSignedInWindow(automation, process.Id, process.MainWindowHandle) is not null)
-                        processes.Add(process.Id);
+                    var signedInWindow = WeChatAction.FindSignedInWindow(automation, process.Id, process.MainWindowHandle);
+                    if (signedInWindow is not null)
+                        signedIn = signedInWindow.Properties.NativeWindowHandle.ValueOrDefault;
+                    if (includeInactive && signedIn == IntPtr.Zero)
+                    {
+                        var handle = WeChatAction.FindMainHwnd(process.Id);
+                        if (handle != IntPtr.Zero && GetWindowThreadProcessId(handle, out var owner) != 0 &&
+                            owner == process.Id && (IsIconic(handle) || !IsWindowVisible(handle)))
+                            inactive = handle;
+                    }
                 }
                 catch (InvalidOperationException) { }
                 catch (System.ComponentModel.Win32Exception) { }
+                clients.Add(new ClientWindow(process.Id, signedIn, inactive));
             }
         }
-        return processes.ToArray();
+        return clients;
     }
 }
 

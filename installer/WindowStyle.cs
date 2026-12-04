@@ -138,6 +138,8 @@ internal class RoundedWindow : Form
     private const int MinMaxStyle = 0x00030000;
     private const int Grip = 6;
     private const int Corner = 22;
+    private const int DwmWindowCornerPreference = 33;
+    private const int DwmBorderColor = 34;
     protected readonly WindowStyle Style = new WindowStyle();
     protected readonly Panel Content = new Panel { Dock = DockStyle.Fill };
     private readonly bool resizable;
@@ -149,6 +151,7 @@ internal class RoundedWindow : Form
     private bool wasMaximized;
     private bool leftNormal;
     private bool restoringSize;
+    private bool usesSystemWindowShape;
 
     protected RoundedWindow(bool resizable)
     {
@@ -190,6 +193,30 @@ internal class RoundedWindow : Form
 
     [DllImport("user32.dll", EntryPoint = "SendMessageW")]
     private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+    protected override void OnHandleCreated(EventArgs args)
+    {
+        base.OnHandleCreated(args);
+        if (!customFrame) return;
+
+        const int noBorder = unchecked((int)0xfffffffe);
+        int border = noBorder;
+        usesSystemWindowShape = DwmSetWindowAttribute(Handle, DwmBorderColor, ref border, sizeof(int)) >= 0;
+        if (usesSystemWindowShape)
+        {
+            // Window regions prevent DWM from rounding the outer edge on Windows 11.
+            WindowStyle.UpdateCorners(this, 0);
+            int roundCorners = 2;
+            DwmSetWindowAttribute(Handle, DwmWindowCornerPreference, ref roundCorners, sizeof(int));
+        }
+        else if (WindowState != FormWindowState.Minimized)
+        {
+            WindowStyle.UpdateCorners(this, WindowState == FormWindowState.Maximized ? 0 : Corner);
+        }
+    }
 
     internal static void ShowMessage(string title, string text, IWin32Window owner = null)
     {
@@ -278,7 +305,7 @@ internal class RoundedWindow : Form
         if (roundedSize == Size && isMaximized == wasMaximized) return;
         roundedSize = Size;
         wasMaximized = isMaximized;
-        WindowStyle.UpdateCorners(this, isMaximized ? 0 : Corner);
+        if (!usesSystemWindowShape) WindowStyle.UpdateCorners(this, isMaximized ? 0 : Corner);
         if (maximize != null)
         {
             maximize.Icon = isMaximized ? WindowAction.Restore : WindowAction.Maximize;

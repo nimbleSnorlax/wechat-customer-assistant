@@ -235,10 +235,10 @@ small, .small { color: var(--muted); font-size: var(--small) }
   content: ""; width: .4375rem; height: .4375rem; border-radius: 50%; background: var(--status-ink); flex: none;
 }
 .automation-indicator b { color: var(--status-ink); font-weight: 650 }
-.automation-indicator:is([data-state="running"], [data-state="background"]), .status-block[data-ready="true"], .account[data-ready="true"] {
+.automation-indicator:is([data-state="running"], [data-state="background"], [data-state="analyzing"], [data-state="replying"], [data-state="grouping"]), .status-block[data-ready="true"], .account[data-ready="true"] {
   --status-ink: var(--success); --status-fill: var(--success-fill);
 }
-.automation-indicator:is([data-state="starting"], [data-state="paused"], [data-state="workbench_paused"], [data-state="reply_pending"], [data-state="configuration_required"]) {
+.automation-indicator:is([data-state="starting"], [data-state="paused"], [data-state="workbench_paused"], [data-state="reply_pending"], [data-state="configuration_required"], [data-state="receive_retrying"], [data-state="wechat_checking"], [data-state="desktop_busy"]) {
   --status-ink: var(--warning); --status-fill: var(--warning-fill);
 }
 .automation-indicator:is([data-state="error"], [data-state="offline"], [data-state="component_missing"]), .status-block.error {
@@ -1497,7 +1497,6 @@ function show(view, focusTab = false) {
   history.replaceState(null, "", "#" + view);
   renderWorkspaceTabs(focusTab);
   paintHistoryActivity();
-  if (settingsReady) loadVisibleModelPicker();
   if (view === "moments") loadVisibleMomentsSettings();
   if (view === "knowledge") {
     refreshHistoryLearning();
@@ -1906,7 +1905,9 @@ async function waitForUpdate(target) {
 const automationLabels = {
   starting:"正在启动", running:"运行中", paused:"等待微信前台", stopped:"未启动",
   workbench_paused:"已暂停",
-  background:"后台接收中", reply_pending:"有消息待核对",
+  background:"后台接收中", reply_pending:"有消息待核对", receive_retrying:"接收重试中", wechat_checking:"核对连接中",
+  analyzing:"正在判断建群", replying:"正在处理回复", grouping:"正在处理建群",
+  desktop_busy:"等待微信空闲",
   disconnected:"微信未连接", configuration_required:"待补充配置", component_missing:"缺少运行组件",
   offline:"状态失联", error:"异常", unknown:"状态未知"
 };
@@ -1933,6 +1934,10 @@ function paintAutomationStatus(kind) {
   indicator.title = state === "workbench_paused" ? "微信窗口操作已暂停。"
     : state === "paused" ? "把已登录的电脑版微信切到前台后开始监听。"
     : state === "reply_pending" ? "已在后台接收消息，等待切到微信后核对并发送。"
+    : state === "receive_retrying" ? "本机微信消息暂时读取失败，正在自动重试。"
+    : state === "wechat_checking" ? "正在重新核对当前微信账号，待处理消息会保留。"
+    : state === "desktop_busy" ? "微信正在执行朋友圈操作，新消息会继续在后台接收。"
+    : ["analyzing","replying","grouping"].includes(state) ? "其他会话的新消息会继续在后台接收，等当前操作结束后处理。"
     : state === "disconnected" ? "暂时未识别到已登录的电脑版微信窗口。" : "";
 }
 function applyAutomationStatus(status) {
@@ -2020,8 +2025,8 @@ function applyAccountStatus(data) {
     $("account-toggle").title = userLabel;
     note("account-avatar",nickname && !privacy ? nickname.match(/[\p{L}\p{N}]/u)?.[0] || "微" : "微");
     note("account-title",checking ? "正在核对微信连接"
-      : found ? "微信已登录" : data.profile ? "本机资料可用" : "未识别到登录");
-    note("account-info",checking ? connectionMessage : found
+      : data.windowInBackground ? "微信在后台" : found ? "微信已登录" : data.profile ? "本机资料可用" : "未识别到登录");
+    note("account-info",checking ? connectionMessage : data.windowInBackground ? "微信窗口已最小化或隐藏。" : found
       ? (privacy ? "账号已隐藏" : nickname ? "当前微信昵称 · " + nickname : "已检测到 " + data.windows + " 个微信窗口")
       : data.profile ? (privacy ? "本机资料账号已隐藏" : "本机资料账号 · " + data.profile) : "请在电脑版微信登录");
     modelHasKey = data.modelKeyPresent;
@@ -2036,7 +2041,6 @@ function applyAccountStatus(data) {
       : found ? "微信已登录，请点「识别微信」获取昵称。"
       : "请打开电脑版微信并完成登录。");
     renderSetupKeyHint();
-    if (settingsReady) loadVisibleModelPicker();
 }
 function describeModel() {
   const existing = configuredModelKey($("model-url").value);
@@ -2083,7 +2087,6 @@ for (const [prefix,refresh] of [["setup",renderSetupKeyHint],["reply",describeMo
   $(prefix + "-key-cancel").addEventListener("click",() => {
     resetModelKey(prefix);
     refresh();
-    loadVisibleModelPicker();
     $(prefix + "-key-change").focus();
   });
   show.addEventListener("click",() => {
@@ -2103,7 +2106,6 @@ function modelPicker(prefix, urlId, keyPrefix, modelId) {
   const feedback = prefix + "-model-feedback";
   let generation = 0;
   let testRequest = 0;
-  let listed = false;
   let loading = false;
   let checking = false;
   const connection = () => ({baseUrl:normalizedModelUrl(url.value), apiKey:key.value.trim()});
@@ -2124,7 +2126,7 @@ function modelPicker(prefix, urlId, keyPrefix, modelId) {
 
   function reset() {
     generation += 1;
-    listed = loading = false;
+    loading = false;
     resetTest();
     list.hidden = true;
     list.replaceChildren();
@@ -2135,14 +2137,14 @@ function modelPicker(prefix, urlId, keyPrefix, modelId) {
     note(feedback,"");
   }
 
-  async function load(manual = false) {
-    if (loading || listed && !manual) return;
+  async function load() {
+    if (loading) return;
     if (!readyToList()) {
-      if (manual) note(feedback,"请先填写有效的接口地址和 AI Key。本机免密接口可留空。",true);
+      note(feedback,"请先填写有效的接口地址和 AI Key。本机免密接口可留空。",true);
       return;
     }
     const attempt = generation;
-    listed = loading = true;
+    loading = true;
     refresh.disabled = true;
     refresh.textContent = "正在获取…";
     refresh.setAttribute("aria-busy","true");
@@ -2195,10 +2197,7 @@ function modelPicker(prefix, urlId, keyPrefix, modelId) {
     }
   }
 
-  for (const input of [url,key]) {
-    input.addEventListener("input",reset);
-    input.addEventListener("change",() => void load());
-  }
+  for (const input of [url,key]) input.addEventListener("input",reset);
   model.addEventListener("input",() => {
     resetTest();
     note(feedback,"");
@@ -2210,7 +2209,6 @@ function modelPicker(prefix, urlId, keyPrefix, modelId) {
     resetTest();
     note(feedback,"");
     if (manual) model.focus();
-    else if (list.value) void check();
   });
   function resetTest() {
     testRequest += 1;
@@ -2219,20 +2217,14 @@ function modelPicker(prefix, urlId, keyPrefix, modelId) {
     test.textContent = "测试连接";
     test.removeAttribute("aria-busy");
   }
-  refresh.addEventListener("click",() => void load(true));
+  refresh.addEventListener("click",() => void load());
   test.addEventListener("click",() => void check());
-  return {load,reset};
+  return {reset};
 }
 const modelPickers = {
   setup: modelPicker("setup","setup-model-url","setup","setup-model-name"),
   ai: modelPicker("model","model-url","reply","model-name")
 };
-function loadVisibleModelPicker() {
-  if (currentView === "ai") void modelPickers.ai.load();
-  if (currentView === "setup" && setupStep === 1 && setupMode() === "model")
-    void modelPickers.setup.load();
-}
-
 function setupMode() { return document.querySelector('input[name="setup-mode"]:checked').value; }
 function renderSetupKeyHint() {
   const existing = configuredModelKey($("setup-model-url").value);
@@ -2250,7 +2242,6 @@ function renderSetupMode() {
   $("setup-history-fields").hidden = !model;
   $("setup-enter-reply").classList.toggle("primary",!model);
   renderSetupKeyHint();
-  if (settingsReady) loadVisibleModelPicker();
 }
 function setupModelFields() {
   return {baseUrl:$("setup-model-url").value,model:$("setup-model-name").value,apiKey:$("setup-api-key").value};
@@ -2267,7 +2258,6 @@ function showSetupStep(step, focus = true) {
   $("setup-forward").textContent = step === 2 ? "完成配置" : "下一步";
   note("setup-feedback","");
   paintHistoryActivity();
-  if (settingsReady) loadVisibleModelPicker();
   if (focus) document.querySelector('[data-setup-step="' + step + '"] h3').focus();
 }
 function renderSetupContact() {
@@ -2871,7 +2861,6 @@ async function loadSettings() {
     paintAutomationStatus("reply");
     paintAutomationStatus("group");
     describeModel();
-    loadVisibleModelPicker();
     renderTone();
     renderGroupAdviser();
     renderGroupRoutes();
@@ -3161,7 +3150,7 @@ const historyPrefixes = ["","setup-"];
 function paintHistoryActivity() {
   const active = historyStarting || historyJobState === "running";
   const message = historyStarting ? "正在启动整理" : historyStopping ? "正在停止整理"
-    : historyPhase === "retrying" ? "模型响应较慢，正在重试" : historyPhase === "model" ? "等待 AI 整理这一批"
+    : historyPhase === "retrying" ? "AI 接口暂时不可用，正在重试" : historyPhase === "model" ? "等待 AI 整理这一批"
     : "正在后台整理";
   const inlineProgress = currentView === "knowledge" ||
     (currentView === "setup" && setupStep === 3 && !$("setup-history-fields").hidden);

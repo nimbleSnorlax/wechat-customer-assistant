@@ -19,6 +19,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 
 from wechat_cli.core.context import AppContext
+from wechat_cli.core.db_cache import DBCache
 from wechat_cli.core.messages import (
     MSG_TYPE_FILTERS,
     _build_message_filters,
@@ -786,6 +787,9 @@ if __name__ == "__main__":
         config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
         if not isinstance(config, dict) or not isinstance(config.get("db_dir"), str) or not config["db_dir"].strip():
             raise ContactDirectoryError("请先配置当前微信账号的本机只读资料。")
+        if selection.get("mode") in {"learning", "style"} and (history_cache := selection.get("historyCache")):
+            DBCache.CACHE_DIR = history_cache
+            DBCache.MTIME_FILE = str(Path(history_cache) / "_mtimes.json")
         if selection.get("mode") == "source":
             result = read_source_identity(AppContext(sys.argv[1]))
         elif selection.get("mode") == "background":
