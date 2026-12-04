@@ -23,7 +23,8 @@ internal sealed class BridgeSession : IDisposable
     {
         var selected = processId ?? WeChatWindows.LoggedInProcess()
             ?? throw new InvalidOperationException("Open one authenticated WeChat client.");
-        var services = WeAutomation.Initialize(options =>
+        // Each bridge session owns the services it disposes. The SDK's internal provider is shared for the process.
+        var services = WeAutomation.Initialize(new ServiceCollection(), options =>
         {
             options.ConfigureDesktopEnvironment = false;
             options.IsForceOpenUITree = false;
@@ -31,7 +32,7 @@ internal sealed class BridgeSession : IDisposable
             options.EnableRecordVideo = false;
             options.EnableOCR = false;
             options.UseDatabaseRead = false;
-        });
+        }).BuildServiceProvider();
         try
         {
             var factory = services.GetRequiredService<WeChatClientFactory>();
