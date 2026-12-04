@@ -1254,7 +1254,7 @@ index 782d005..544a1e1 100644
          /// 修改群名，适用于自有群群名修改
          /// </summary>
 diff --git a/WeChatAuto4_X/WeChatAuto/Components/WeChatClientFactory.cs b/WeChatAuto4_X/WeChatAuto/Components/WeChatClientFactory.cs
-index 339e0ac..2b5fadd 100644
+index 339e0ac..7eed32f 100644
 --- a/WeChatAuto4_X/WeChatAuto/Components/WeChatClientFactory.cs
 +++ b/WeChatAuto4_X/WeChatAuto/Components/WeChatClientFactory.cs
 @@ -14,6 +14,7 @@ using WeAutoCommon.Models;
@@ -1265,7 +1265,15 @@ index 339e0ac..2b5fadd 100644
  using System.Drawing;
  using WeChatAuto.Models;
  using System.IO;
-@@ -128,6 +129,21 @@ namespace WeChatAuto.Components
+@@ -30,6 +31,7 @@ namespace WeChatAuto.Components
+     {
+         // TODO: 每次微信版本变化应该检查这里是否需要修改.
+         private const string CURRENT_WEIXIN_CLASSNAME = "Qt51514QWindowIcon";
++        private const string ProfileCardClass = "mmui::ProfileUniquePop";
+         private bool _IsInit = false;
+         private readonly AutoLogger<WeChatClientFactory> _logger;
+         private IServiceProvider _serviceProvider;
+@@ -128,6 +130,21 @@ namespace WeChatAuto.Components
              throw new WechatClientNotExistException($"微信客户端[{name}]不存在，请检查微信是否打开");
          }
  
@@ -1287,7 +1295,7 @@ index 339e0ac..2b5fadd 100644
          /// <summary>
          /// 获取微信客户端列表
          /// 微信客户端请参见<see cref="WeChatClient"/>
-@@ -466,63 +482,7 @@ namespace WeChatAuto.Components
+@@ -466,63 +483,7 @@ namespace WeChatAuto.Components
          {
              try
              {
@@ -1352,7 +1360,7 @@ index 339e0ac..2b5fadd 100644
              }
              catch (Exception ex)
              {
-@@ -531,6 +491,121 @@ namespace WeChatAuto.Components
+@@ -531,6 +492,146 @@ namespace WeChatAuto.Components
              }
          }
  
@@ -1363,23 +1371,23 @@ index 339e0ac..2b5fadd 100644
 +            var main = Retry.WhileNull(() => WeChatAction.FindSignedInWindow(automation, processId, process.MainWindowHandle),
 +                TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(200)).Result?.AsWindow();
 +            if (main == null)
-+                throw new InvalidOperationException("The signed-in WeChat window is unavailable.");
++                throw new AccountVerificationException("main-window-unavailable", "The signed-in WeChat window is unavailable.");
 +            SupperMouseKey.CheckDesktopInput();
 +            if (SupperMouseKey.CanUseDesktopInput == null) main.Focus();
 +            var avatar = Retry.WhileNull(() => FindOwnAvatar(main), TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(150)).Result;
 +            if (avatar == null)
-+                throw new InvalidOperationException("Could not locate the account avatar in the WeChat sidebar.");
++                throw new AccountVerificationException("sidebar-avatar-unavailable", "Could not locate the account avatar in the WeChat sidebar.");
 +
-+            var card = FindProfileAvatar(automation, main, processId);
++            var card = FindAccountProfile(automation, main, processId);
 +            // A profile from an earlier interaction may already be open. Close it before opening our own.
 +            if (card != null)
 +            {
 +                SupperMouseKey.CheckDesktopInput();
 +                Keyboard.Type(VirtualKeyShort.ESC);
-+                Retry.WhileTrue(() => FindProfileAvatar(automation, main, processId) != null,
++                Retry.WhileTrue(() => FindAccountProfile(automation, main, processId) != null,
 +                    TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(100));
-+                if (FindProfileAvatar(automation, main, processId) != null)
-+                    throw new InvalidOperationException("The previous WeChat profile remained open.");
++                if (FindAccountProfile(automation, main, processId) != null)
++                    throw new AccountVerificationException("previous-profile-still-open", "The previous WeChat profile remained open.");
 +            }
 +            var bounds = avatar.BoundingRectangle;
 +            SupperMouseKey.CheckDesktopInput();
@@ -1387,27 +1395,33 @@ index 339e0ac..2b5fadd 100644
 +            SupperMouseKey.LeftClick();
 +            try
 +            {
-+                card = Retry.WhileNull(() => FindProfileAvatar(automation, main, processId), TimeSpan.FromSeconds(4),
++                card = Retry.WhileNull(() => FindAccountProfile(automation, main, processId), TimeSpan.FromSeconds(4),
 +                    TimeSpan.FromMilliseconds(150)).Result;
 +                if (card == null)
-+                    throw new InvalidOperationException("The WeChat account profile did not open.");
++                    throw new AccountVerificationException("profile-unavailable", "The WeChat account profile could not be identified.");
 +                var account = Retry.WhileNull(() => ReadProfileAlias(card, main), TimeSpan.FromSeconds(2),
 +                    TimeSpan.FromMilliseconds(150)).Result;
-+                if (account == null || (!string.IsNullOrEmpty(expectedAlias) &&
-+                    !string.Equals(account, expectedAlias, StringComparison.OrdinalIgnoreCase)))
-+                    throw new InvalidOperationException("Could not verify the account ID in the WeChat profile.");
-+                var name = card.Name?.Trim();
++                if (account == null)
++                    throw new AccountVerificationException("account-id-unreadable", "Could not read the account ID in the WeChat profile.");
++                if (!string.IsNullOrEmpty(expectedAlias) && !string.Equals(account, expectedAlias, StringComparison.OrdinalIgnoreCase))
++                    throw new AccountVerificationException("account-id-mismatch", "The WeChat profile belongs to a different account.");
++
++                var profileAvatar = FindProfileAvatar(card);
++                var name = profileAvatar?.Name?.Trim();
++                if (string.IsNullOrWhiteSpace(name))
++                    name = card.FindFirstDescendant(cf => cf.ByAutomationId("right_v_view.nickname_button_view.display_name_text")
++                        .And(cf.ByControlType(ControlType.Text)))?.Name?.Trim();
 +                if (string.IsNullOrWhiteSpace(name))
 +                    name = avatar.Name?.Trim();
 +                if (string.IsNullOrWhiteSpace(name))
-+                    throw new InvalidOperationException("Could not read the nickname in the WeChat account profile.");
++                    throw new AccountVerificationException("nickname-unreadable", "Could not read the nickname in the WeChat account profile.");
 +                var info = new OwerInfo { WxId = account, NickName = name };
-+                if (captureAvatar)
++                if (captureAvatar && profileAvatar != null)
 +                {
 +                    var folder = Path.Combine(AppContext.BaseDirectory, "Avator");
 +                    Directory.CreateDirectory(folder);
 +                    info.AvatorPath = Path.Combine(folder, account + ".png");
-+                    card.CaptureToFile(info.AvatorPath);
++                    profileAvatar.CaptureToFile(info.AvatorPath);
 +                }
 +                return (info, main);
 +            }
@@ -1418,23 +1432,25 @@ index 339e0ac..2b5fadd 100644
 +            }
 +        }
 +
-+        private static bool VisibleAvatar(AutomationElement element) => element.IsEnabled &&
++        private static bool VisibleElement(AutomationElement element) => element.IsEnabled &&
 +            !element.Properties.IsOffscreen.ValueOrDefault && !element.BoundingRectangle.IsEmpty;
 +
 +        private static AutomationElement FindOwnAvatar(Window main)
 +        {
 +            var navigation = WeChatAction.FindNavigationBar(main);
 +            if (navigation == null) return null;
-+            var avatars = navigation.FindAllDescendants(cf => cf.ByClassName("mmui::ContactHeadView"))
-+                .Where(VisibleAvatar).Take(2).ToArray();
++            var avatars = navigation.FindAllDescendants(cf => cf.ByClassName("mmui::ContactHeadView")
++                .Or(cf.ByAutomationId("head_image_v_view.head_view_")))
++                .Where(VisibleElement).Take(2).ToArray();
 +            if (avatars.Length != 0) return avatars.Length == 1 ? avatars[0] : null;
 +
 +            // Some layouts expose the avatar next to the navigation toolbar in the same column.
 +            var topTab = navigation.FindAllDescendants(cf => cf.ByClassName("mmui::XTabBarItem"))
-+                .Where(VisibleAvatar).OrderBy(tab => tab.BoundingRectangle.Top).FirstOrDefault();
++                .Where(VisibleElement).OrderBy(tab => tab.BoundingRectangle.Top).FirstOrDefault();
 +            if (topTab == null) return null;
 +            var tab = topTab.BoundingRectangle;
-+            avatars = main.FindAllDescendants(cf => cf.ByClassName("mmui::ContactHeadView")).Where(VisibleAvatar)
++            avatars = main.FindAllDescendants(cf => cf.ByClassName("mmui::ContactHeadView")
++                .Or(cf.ByAutomationId("head_image_v_view.head_view_"))).Where(VisibleElement)
 +                .Where(head =>
 +                {
 +                    var bounds = head.BoundingRectangle;
@@ -1445,24 +1461,31 @@ index 339e0ac..2b5fadd 100644
 +            return avatars.Length == 1 ? avatars[0] : null;
 +        }
 +
-+        private static AutomationElement FindProfileAvatar(UIA3Automation automation, Window main, int processId)
-+        {
-+            AutomationElement Find(AutomationElement root) => root?.FindAllDescendants(cf =>
-+                cf.ByAutomationId("head_image_v_view.head_view_").And(cf.ByControlType(ControlType.Button)))
-+                .FirstOrDefault(VisibleAvatar);
++        private static AutomationElement FindProfileAvatar(AutomationElement profile) => profile.FindAllDescendants(cf =>
++            cf.ByAutomationId("head_image_v_view.head_view_").And(cf.ByControlType(ControlType.Button)))
++            .FirstOrDefault(VisibleElement);
 +
++        private static AutomationElement FindAccountProfile(UIA3Automation automation, Window main, int processId)
++        {
 +            var handle = main.Properties.NativeWindowHandle.Value;
-+            return WeChatAction.ListWindows(processId).Where(window => window.Visible && window.Hwnd != handle)
++            var otherWindows = WeChatAction.ListWindows(processId).Where(window => window.Visible && window.Hwnd != handle)
 +                .Select(window => automation.FromHandle(window.Hwnd))
-+                .Where(window => window != null && (WeChatAction.IsClientWindowTitle(window.Properties.Name.ValueOrDefault)
-+                    || window.Properties.ClassName.ValueOrDefault == "mmui::ProfileUniquePop"))
-+                .Select(Find).FirstOrDefault(avatar => avatar != null)
-+                ?? Find(main.FindFirstDescendant(cf => cf.ByClassName("mmui::ProfileUniquePop")));
++                .Where(window => window != null).ToArray();
++            return otherWindows.FirstOrDefault(window => window.Properties.ClassName.ValueOrDefault == ProfileCardClass && VisibleElement(window))
++                ?? main.FindAllDescendants(cf => cf.ByClassName(ProfileCardClass)).FirstOrDefault(VisibleElement)
++                ?? otherWindows.Where(window => WeChatAction.IsClientWindowTitle(window.Properties.Name.ValueOrDefault))
++                    .Select(window => window.FindAllDescendants(cf => cf.ByClassName(ProfileCardClass)).FirstOrDefault(VisibleElement)
++                        ?? (FindProfileAvatar(window) != null ? window : null))
++                    .FirstOrDefault(profile => profile != null);
 +        }
 +
-+        private static string ReadProfileAlias(AutomationElement avatar, Window main)
++        private static string ReadProfileAlias(AutomationElement card, Window main)
 +        {
-+            var panel = avatar.GetParent();
++            if (card.Properties.ClassName.ValueOrDefault == ProfileCardClass)
++                return WeChatAction.ReadProfileAccountId(card);
++
++            // Older popups expose the avatar but no typed profile container.
++            var panel = FindProfileAvatar(card)?.GetParent();
 +            for (var depth = 0; panel != null && !panel.Equals(main) && depth < 4; depth++, panel = panel.GetParent())
 +            {
 +                var alias = WeChatAction.ReadProfileAccountId(panel);
@@ -1471,10 +1494,20 @@ index 339e0ac..2b5fadd 100644
 +            return null;
 +        }
 +
++        public sealed class AccountVerificationException : InvalidOperationException
++        {
++            public string Reason { get; }
++
++            internal AccountVerificationException(string reason, string message) : base(message)
++            {
++                Reason = reason;
++            }
++        }
++
  
          /// <summary>
          /// 释放资源
-@@ -574,4 +649,4 @@ namespace WeChatAuto.Components
+@@ -574,4 +675,4 @@ namespace WeChatAuto.Components
              }
          }
      }

@@ -6,6 +6,7 @@ using FlaUI.Core.AutomationElements;
 using FlaUI.UIA3;
 using Microsoft.Win32;
 using WeAutoCommon.Utils;
+using WeChatAuto.Components;
 using WeChatAuto.Utils;
 
 if (args is ["--group-worker", var port] && int.TryParse(port, out var portNumber))
@@ -50,7 +51,8 @@ try
 catch (Exception error)
 {
     var frame = new StackTrace(error).GetFrame(0)?.GetMethod()?.Name;
-    Console.WriteLine("WECHAT_RESULT " + JsonSerializer.Serialize(new { error = error.GetType().Name, stage = frame }));
+    var reason = (error as WeChatClientFactory.AccountVerificationException)?.Reason;
+    Console.WriteLine("WECHAT_RESULT " + JsonSerializer.Serialize(new { error = error.GetType().Name, stage = frame, reason }));
     return 1;
 }
 

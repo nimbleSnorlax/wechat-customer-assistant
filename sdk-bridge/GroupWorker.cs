@@ -338,14 +338,14 @@ internal static class GroupWorker
         {
             if (WeChatWindows.LoggedInProcess() != wechatProcess)
             {
-                await SetStates(api, config, "wechat_checking");
+                await DeferBackgroundMessage(api, config, incoming, null, "wechat_checking");
                 return false;
             }
             using var session = BridgeSession.Open(wechatProcess, resolved.OwnerAlias);
             if (!string.Equals(session.Client.Alias, resolved.OwnerAlias, StringComparison.OrdinalIgnoreCase))
             {
                 TraceWorker("The local history account and current WeChat account do not match.");
-                await SetStates(api, config, "wechat_checking");
+                await DeferBackgroundMessage(api, config, incoming, null, "wechat_checking");
                 return false;
             }
             accountVerified = true;
@@ -374,7 +374,7 @@ internal static class GroupWorker
             TraceWorkerError(accountVerified ? $"verify-and-{kind}" : "connect-wechat", error);
             if (!accountVerified)
             {
-                await SetStates(api, config, "wechat_checking");
+                await DeferBackgroundMessage(api, config, incoming, null, "wechat_checking");
                 return false;
             }
             await DeferBackgroundMessage(api, config, incoming, kind,
@@ -383,10 +383,13 @@ internal static class GroupWorker
         }
     }
 
-    private static async Task DeferBackgroundMessage(HttpClient api, Config config, Candidate incoming, string kind, string state)
+    private static async Task DeferBackgroundMessage(HttpClient api, Config config, Candidate incoming, string? kind, string state)
     {
         await Post(api, "background-defer", new { incoming.CustomerId, incoming.EventId, incoming.ResumeReply, config.Revision });
-        await Post(api, "state", new { kind, state });
+        if (kind is null)
+            await SetStates(api, config, state);
+        else
+            await Post(api, "state", new { kind, state });
     }
 
     private static bool WorkbenchInterrupted(Exception error, CancellationToken stopping) =>
@@ -526,7 +529,8 @@ internal static class GroupWorker
         var status = error is HttpRequestException http
             ? http.StatusCode is { } code ? $" HTTP {(int)code}" : $" {http.HttpRequestError}" : "";
         var socket = error.GetBaseException() is SocketException inner ? $" {inner.SocketErrorCode}" : "";
-        TraceWorker($"{stage}: {error.GetType().Name}{status}{socket} ({method})");
+        var reason = error is WeChatClientFactory.AccountVerificationException account ? $" {account.Reason}" : "";
+        TraceWorker($"{stage}: {error.GetType().Name}{status}{socket}{reason} ({method})");
     }
     private static Task Result(HttpClient api, Plan plan, string state, string[]? members = null, string? actualGroupName = null) =>
         Post(api, "result", new { plan.Id, state, members, actualGroupName, completedAt = DateTimeOffset.Now.ToString("O") });
