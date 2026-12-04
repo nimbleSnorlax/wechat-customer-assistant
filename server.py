@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -20,7 +21,7 @@ import urllib.request
 import zipfile
 from contextlib import closing, contextmanager
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -69,6 +70,7 @@ MOMENTS_RUN_OWNER = secrets.token_hex(16)
 MOMENTS_DESKTOP_REQUESTED = threading.Event()
 MOMENTS_DESKTOP_SOURCE = ""
 MOMENTS_VIDEO_SOURCE = ""
+KNOWLEDGE_PICKER_SOURCE = ""
 MOMENTS_CONTEXT = 36
 MOMENTS_LIKE_SCAN_LIMIT = 30
 DEFAULT_MOMENTS_LIKE_PROMPT = "适合点赞的包括庆祝、好消息、成果分享、积极进展和轻松愉快的日常。遇到悲伤、悼念、疾病、事故、抱怨或看不清语境的动态，请跳过。"
@@ -80,7 +82,12 @@ HISTORY_MODEL_TIMEOUT = 90
 MAX_FILE = 8 * 1024 * 1024
 MAX_TEXT = 800_000
 TEXT_TYPES = {".txt", ".md", ".csv"}
+DOCUMENT_TYPES = TEXT_TYPES | {".docx", ".pdf"}
 MAX_DOCS = 40
+KNOWLEDGE_PICKER_LOCK = threading.Lock()
+KNOWLEDGE_PICKS_LOCK = threading.Lock()
+KNOWLEDGE_PICKS = {}
+KNOWLEDGE_PICK_LIFETIME = 30 * 60
 CLI_LOCK = threading.Lock()
 DOCUMENT_ANALYSES = Queue()
 DOCUMENT_ANALYSIS_LOCK = threading.Lock()
@@ -826,6 +833,29 @@ def run_local(command, timeout, input_text=None, *, desktop_control=False):
             forget_local_process(process)
 
 
+def build_windows_component(name, source, references, cache):
+    folder = cache / hashlib.sha256(source.encode()).hexdigest()[:24]
+    output = folder / f"{name}.exe"
+    if output.is_file():
+        return output
+    framework = Path(os.environ["WINDIR"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319"
+    libraries = [framework / name for name in references]
+    compiler = framework / "csc.exe"
+    if not all(path.is_file() for path in (*libraries, compiler)):
+        raise FileNotFoundError("Windows desktop compiler or library missing")
+    folder.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=folder) as staging:
+        code = Path(staging) / f"{name}.cs"
+        binary = Path(staging) / output.name
+        code.write_text(source, encoding="utf-8-sig")
+        result = run_local([str(compiler), "/nologo", "/platform:x64", f"/out:{binary}",
+                            *(f"/r:{library}" for library in libraries), str(code)], 18)
+        if result.returncode or not binary.is_file():
+            raise subprocess.CalledProcessError(result.returncode or 1, result.args)
+        os.replace(binary, output)
+    return output
+
+
 def wechat_cli(*arguments, timeout=18):
     config = active_reader_config()
     if not CLI.is_file():
@@ -1272,6 +1302,121 @@ def analyze_setup_style(value):
         raise AppError("请先保存 AI 配置。")
     config = json.loads(row["value"])
     return analyze_style(value | {"useModel": True}, config=config, key=unseal_model_key(config))
+
+
+@dataclass
+class KnowledgePick:
+    account: dict
+    kind: str
+    files: list
+    expires: float
+    uploaded: dict = field(default_factory=dict)
+
+
+def choose_knowledge_paths(kind, extensions):
+    if sys.platform != "win32":
+        raise AppError("文件选择窗口需要在 Windows 上运行。", 503)
+    if not KNOWLEDGE_PICKER_LOCK.acquire(blocking=False):
+        raise AppError("文件选择窗口已打开，请先完成选择。", 409)
+    try:
+        source = KNOWLEDGE_PICKER_SOURCE or (ROOT / "installer" / "KnowledgePicker.cs").read_text(encoding="utf-8")
+        program = build_windows_component("KnowledgePicker", source, ("System.Windows.Forms.dll",),
+                                          DATA / "knowledge-picker")
+        label = "图片" if kind == "image" else "资料"
+        patterns = ";".join("*" + suffix for suffix in sorted(extensions))
+        result = run_local([str(program), "选择" + label + "或文件夹", label + "文件", patterns], 600)
+        result.check_returncode()
+        lines = result.stdout.splitlines()
+        if not lines:
+            return False, []
+        folder = lines[0] == "folder"
+        paths = [Path(base64.b64decode(line, validate=True).decode("utf-8")) for line in lines[1:]]
+        if (lines[0] not in {"files", "folder"} or not paths or (folder and len(paths) != 1)
+                or any(not path.is_absolute() for path in paths)):
+            raise ValueError("Invalid file selection")
+        return folder, paths
+    except subprocess.TimeoutExpired as error:
+        raise AppError("选择文件已超时，请重新打开选择窗口。", 409) from error
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise AppError("暂时无法打开本机文件选择窗口，请稍后重试。", 503) from error
+    finally:
+        KNOWLEDGE_PICKER_LOCK.release()
+
+
+def knowledge_folder_files(folder):
+    for directory, subfolders, filenames in os.walk(folder):
+        subfolders[:] = sorted(name for name in subfolders if not (Path(directory) / name).is_junction())
+        for name in sorted(filenames):
+            yield Path(directory) / name
+
+
+def knowledge_file_signature(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def pick_knowledge_files(kind):
+    if kind not in ("document", "image"):
+        raise AppError("资料类型无效。")
+    account = request_account()
+    extensions = IMAGE_TYPES if kind == "image" else DOCUMENT_TYPES
+    is_folder, paths = choose_knowledge_paths(kind, extensions)
+    if not paths:
+        return {"cancelled": True}
+    if account is not ACTIVE_ACCOUNT or WORKBENCH_EXIT.is_set():
+        raise AppError("微信账号已切换，请重新选择文件。", 409)
+    folder = paths[0] if is_folder else None
+    files, skipped = [], 0
+    for path in knowledge_folder_files(folder) if folder else paths:
+        try:
+            if path.suffix.lower() in extensions:
+                info = path.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_FILE:
+                    files.append((path, knowledge_file_signature(info)))
+                    continue
+        except OSError:
+            pass
+        skipped += 1
+    ticket = ""
+    with KNOWLEDGE_PICKS_LOCK:
+        if account is not ACTIVE_ACCOUNT or WORKBENCH_EXIT.is_set():
+            raise AppError("微信账号已切换，请重新选择文件。", 409)
+        now = time.monotonic()
+        for expired in [key for key, pick in KNOWLEDGE_PICKS.items() if pick.expires <= now or pick.account is not account]:
+            del KNOWLEDGE_PICKS[expired]
+        if files:
+            ticket = secrets.token_urlsafe(24)
+            KNOWLEDGE_PICKS[ticket] = KnowledgePick(account, kind, files, now + KNOWLEDGE_PICK_LIFETIME)
+    return {"ticket": ticket, "folder": (folder.name or folder.anchor) if folder else "",
+            "files": [path.name for path, _ in files], "skipped": skipped}
+
+
+def import_picked_knowledge_file(value):
+    ticket, index = value.get("ticket"), value.get("index")
+    if not isinstance(ticket, str) or type(index) is not int or index < 0:
+        raise AppError("所选文件无效，请重新选择。")
+    account = request_account()
+    with KNOWLEDGE_PICKS_LOCK:
+        pick = KNOWLEDGE_PICKS.get(ticket)
+        if (not pick or pick.account is not account or account is not ACTIVE_ACCOUNT
+                or pick.expires <= time.monotonic() or index >= len(pick.files)):
+            raise AppError("文件选择已失效，请重新选择。", 409)
+        if index in pick.uploaded:
+            return pick.uploaded[index]
+        path, signature = pick.files[index]
+        try:
+            with path.open("rb") as source:
+                if knowledge_file_signature(os.fstat(source.fileno())) != signature:
+                    raise AppError("所选文件已修改，请重新选择。", 409)
+                data = source.read(MAX_FILE + 1)
+                if len(data) != signature[2] or knowledge_file_signature(os.fstat(source.fileno())) != signature:
+                    raise AppError("所选文件已修改，请重新选择。", 409)
+        except OSError as error:
+            raise AppError("暂时无法读取所选文件，请确认文件仍可访问。", 409) from error
+        if account is not ACTIVE_ACCOUNT:
+            raise AppError("微信账号已切换，请重新选择文件。", 409)
+        imported = receive_document(path.name, data, pick.kind)
+        pick.uploaded[index] = imported
+        return imported
 
 
 def receive_document(name, data, kind="document"):
@@ -2370,27 +2515,13 @@ def moments_desktop_program():
 def build_moments_component(name, source, references):
     if sys.platform != "win32":
         raise MomentsDeliveryBlocked("朋友圈发布需要在 Windows 上运行电脑版微信。")
-    folder = DATA / "moments-component" / hashlib.sha256(source.encode()).hexdigest()[:24]
-    output = folder / f"{name}.exe"
-    if output.is_file():
-        return output
-    framework = Path(os.environ["WINDIR"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319"
-    libraries = [framework / name for name in references]
-    compiler = framework / "csc.exe"
-    if not all(path.is_file() for path in (*libraries, compiler)):
-        raise MomentsDeliveryBlocked("本机缺少 Windows 微信发布组件所需的 .NET Framework。")
-    folder.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=folder) as staging:
-        code = Path(staging) / f"{name}.cs"
-        binary = Path(staging) / output.name
-        code.write_text(source, encoding="utf-8-sig")
-        result = run_local([str(compiler), "/nologo", "/platform:x64", f"/out:{binary}",
-                            *(f"/r:{library}" for library in libraries), str(code)], 18)
-        if result.returncode or not binary.is_file():
-            print("Moments component could not be built.", file=sys.stderr)
-            raise MomentsDeliveryBlocked("本机微信发布组件未能准备完成。")
-        os.replace(binary, output)
-    return output
+    try:
+        return build_windows_component(name, source, references, DATA / "moments-component")
+    except FileNotFoundError as error:
+        raise MomentsDeliveryBlocked("本机缺少 Windows 微信发布组件所需的 .NET Framework。") from error
+    except subprocess.CalledProcessError as error:
+        print("Moments component could not be built.", file=sys.stderr)
+        raise MomentsDeliveryBlocked("本机微信发布组件未能准备完成。") from error
 
 
 @contextmanager
@@ -4485,6 +4616,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(identify_setup_account())
         if method == "POST" and path == "/api/knowledge":
             return self.reply(receive_document(param("name"), self.body(MAX_FILE), param("kind", "document")), 201)
+        if method == "POST" and path == "/api/knowledge/pick":
+            return self.reply(pick_knowledge_files(self.payload().get("kind")))
+        if method == "POST" and path == "/api/knowledge/import":
+            return self.reply(import_picked_knowledge_file(self.payload()), 201)
         if method == "POST" and re.fullmatch(r"/api/knowledge/[1-9]\d{0,12}/analysis", path):
             self.payload()
             return self.reply(start_document_analysis(int(path.split("/")[3])), 202)

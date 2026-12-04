@@ -380,16 +380,16 @@ main > [data-panel] { display: grid; grid-template-columns: minmax(0, 1fr); alig
 .setup-history { display: grid; gap: .875rem; padding: 1rem; border-radius: var(--radius-group); background: var(--surface) }
 
 /* Buttons, editable fields, and grouped choices. */
-.btn, input::file-selector-button {
+.btn {
   display: inline-flex; align-items: center; justify-content: center; gap: .375rem; min-height: var(--tap);
   padding: .5rem .75rem; border: 1px solid transparent; border-radius: .625rem;
   color: var(--accent); background: transparent; font-weight: 600; line-height: 1.35; text-align: center;
   transition: background-color .16s ease, color .16s ease, transform .13s ease;
 }
-.btn:hover:not(:disabled), input:not(:disabled)::file-selector-button:hover { background: var(--fill-hover) }
+.btn:hover:not(:disabled) { background: var(--fill-hover) }
 .btn:active:not(:disabled) { transform: scale(.98) }
-.btn.primary, input::file-selector-button { background: var(--primary); color: var(--on-primary) }
-.btn.primary:hover:not(:disabled), input:not(:disabled)::file-selector-button:hover { background: var(--primary-hover) }
+.btn.primary { background: var(--primary); color: var(--on-primary) }
+.btn.primary:hover:not(:disabled) { background: var(--primary-hover) }
 .btn.danger { color: var(--danger); background: var(--danger-fill) }
 .btn.danger:hover:not(:disabled) { background: var(--danger-hover) }
 .btn.danger.primary { background: var(--danger-solid); color: #fff }
@@ -559,8 +559,6 @@ legend { margin-block-end: .5rem }
 .knowledge-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: .5rem }
 .knowledge-drop { padding: .875rem; border: 1px dashed var(--control-line); border-radius: var(--radius-control); background: var(--panel) }
 .knowledge-drop[data-dragging="true"] { border-color: var(--focus); background: var(--tint) }
-.knowledge-upload input[type="file"] { width: 100%; min-width: 0; overflow: hidden }
-input::file-selector-button { font: inherit; font-weight: 650; cursor: pointer; margin-inline-end: .5rem }
 .knowledge-image { display: block; inline-size: min(100%, 12rem); max-block-size: 8rem; margin-block: .375rem; object-fit: contain; object-position: start; border-radius: var(--radius-control) }
 .knowledge-points { margin-block-start: .375rem; max-width: 54ch }
 .knowledge-points ul { padding-inline-start: 1.25rem; margin-block: .125rem .375rem }
@@ -650,7 +648,7 @@ input::file-selector-button { font: inherit; font-weight: 650; cursor: pointer; 
 @keyframes sheet-in { from { opacity: 0; transform: translateY(.5rem) scale(.99) } }
 @keyframes drawer-in { from { opacity: 0; transform: translateX(-.5rem) } }
 @media (prefers-reduced-motion: reduce) {
-  .btn, input::file-selector-button, .input, textarea, .switch-row input, .switch-row input::before { transition: none }
+  .btn, .input, textarea, .switch-row input, .switch-row input::before { transition: none }
   .btn:active:not(:disabled) { transform: none }
   .version-control[data-update-status="available"] .version-dot, .history-spinner, .btn[aria-busy="true"]::after { animation: none }
 }
@@ -1294,10 +1292,10 @@ input::file-selector-button { font: inherit; font-weight: 650; cursor: pointer; 
             <summary>上传资料</summary>
             <form class="panel-body" id="upload-form" data-knowledge-kind="document">
               <div class="field knowledge-drop">
-                <label for="file">拖拽资料到这里，或选择多份文件</label>
-                <input id="file" type="file" accept=".txt,.md,.csv,.docx,.pdf" multiple>
+                <strong>拖拽资料到这里</strong>
+                <div><button class="btn" type="button" data-choose-files>选择文件</button></div>
                 <small>支持 TXT、Markdown、CSV、Word 和 PDF，单份最多 8 MB。开启 AI 回复后自动提炼要点。</small>
-                <span class="small" data-file-selection role="status"></span>
+                <span class="local-status small" data-file-selection role="status"></span>
               </div>
               <div class="form-actions settings-footer"><button class="btn primary" id="upload-button" type="submit" disabled>上传</button><span class="local-status small" id="file-feedback" role="status"></span></div>
             </form>
@@ -1310,10 +1308,10 @@ input::file-selector-button { font: inherit; font-weight: 650; cursor: pointer; 
             <summary>上传图片</summary>
             <form class="panel-body" id="image-upload-form" data-knowledge-kind="image">
               <div class="field knowledge-drop">
-                <label for="knowledge-image-file">拖拽图片到这里，或选择多张图片</label>
-                <input id="knowledge-image-file" type="file" accept=".jpg,.jpeg,.png" multiple>
+                <strong>拖拽图片到这里</strong>
+                <div><button class="btn" type="button" data-choose-files>选择文件</button></div>
                 <small>支持 JPG、PNG，单张最多 8 MB。使用支持识图的模型后，AI 可选用合适的原图回复。</small>
-                <span class="small" data-file-selection role="status"></span>
+                <span class="local-status small" data-file-selection role="status"></span>
               </div>
               <div class="form-actions"><button class="btn primary" type="submit" disabled>上传</button><span class="local-status small" id="image-file-feedback" role="status"></span></div>
             </form>
@@ -3559,24 +3557,45 @@ async function loadFiles(kind = "document") {
 for (const form of document.querySelectorAll("[data-knowledge-kind]")) {
   const kind = form.dataset.knowledgeKind;
   const panel = knowledgeFiles[kind];
-  const input = form.querySelector('input[type="file"]');
+  const chooseFiles = form.querySelector("[data-choose-files]");
   const drop = form.querySelector(".knowledge-drop");
   const submit = form.querySelector('button[type="submit"]');
   const selection = form.querySelector("[data-file-selection]");
-  let selected = [], uploading = false;
-  function selectFiles(files) {
+  let selected = [], uploading = false, choosing = false;
+  function selectFiles(files, folderLabel = "", skipped = 0) {
     selected = [...files];
-    selection.textContent = selected.length
+    let summary = selected.length
       ? "已选 " + selected.length + " " + panel.unit + "　" + selected.slice(0,3).map(file => file.name).join("、")
         + (selected.length > 3 ? " 等" : "") : "";
-    submit.disabled = uploading || !selected.length;
+    if (folderLabel || skipped) summary ||= "没有可上传的" + panel.label;
+    if (folderLabel) summary = "“" + folderLabel + "” · " + summary;
+    if (skipped) summary += "。已跳过 " + skipped + " 个不符合上传要求的文件。";
+    selection.textContent = summary;
+    submit.disabled = choosing || uploading || !selected.length;
   }
-  input.addEventListener("change", () => selectFiles(input.files));
+  chooseFiles.addEventListener("click", async () => {
+    choosing = true;
+    submit.disabled = true;
+    await pending(chooseFiles,"正在选择",async () => {
+      try {
+        const picked = await jsonRequest("/api/knowledge/pick","POST",{kind});
+        if (!picked.cancelled) {
+          const files = picked.files.map((name,index) => ({name,index,ticket:picked.ticket}));
+          selectFiles(files,picked.folder,picked.skipped);
+          note(panel.feedback,"");
+        }
+      } catch(error) {
+        note(panel.feedback,error.message,true);
+      }
+    });
+    choosing = false;
+    submit.disabled = !selected.length;
+  });
   drop.addEventListener("dragover", event => {
     if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = uploading ? "none" : "copy";
-    if (!uploading) drop.dataset.dragging = "true";
+    event.dataTransfer.dropEffect = choosing || uploading ? "none" : "copy";
+    if (!choosing && !uploading) drop.dataset.dragging = "true";
   });
   drop.addEventListener("dragleave", event => {
     if (!drop.contains(event.relatedTarget)) delete drop.dataset.dragging;
@@ -3584,25 +3603,29 @@ for (const form of document.querySelectorAll("[data-knowledge-kind]")) {
   drop.addEventListener("drop", event => {
     event.preventDefault();
     delete drop.dataset.dragging;
-    if (uploading || !event.dataTransfer.files.length) return;
-    input.value = "";
+    if (choosing || uploading || !event.dataTransfer.files.length) return;
     selectFiles(event.dataTransfer.files);
+    note(panel.feedback,"");
   });
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    if (uploading || !selected.length) return;
+    if (choosing || uploading || !selected.length) return;
     const files = [...selected], failed = [];
     const account = sessionStorage.getItem("wechat-workbench-account");
     let completed = 0, message = "";
     uploading = true;
-    input.disabled = true;
+    chooseFiles.disabled = true;
     await pending(submit,"正在上传",async () => {
       for (const [index,file] of files.entries()) {
         if (sessionStorage.getItem("wechat-workbench-account") !== account) return;
         note(panel.feedback,"正在上传 " + (index + 1) + " / " + files.length);
         try {
-          const params = new URLSearchParams({name:file.name,kind});
-          await request("/api/knowledge?" + params,{method:"POST",body:file});
+          if (file.ticket) {
+            await jsonRequest("/api/knowledge/import","POST",{ticket:file.ticket,index:file.index});
+          } else {
+            const params = new URLSearchParams({name:file.name,kind});
+            await request("/api/knowledge?" + params,{method:"POST",body:file});
+          }
           completed++;
         } catch(error) {
           failed.push(file);
@@ -3614,8 +3637,7 @@ for (const form of document.querySelectorAll("[data-knowledge-kind]")) {
         (failed.length ? "，" + failed.length + " " + panel.unit + "失败。" + message : "。"),Boolean(failed.length));
     });
     uploading = false;
-    input.disabled = false;
-    input.value = "";
+    chooseFiles.disabled = false;
     selectFiles(failed);
   });
 }
