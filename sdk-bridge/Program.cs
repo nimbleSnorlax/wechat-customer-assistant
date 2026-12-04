@@ -198,7 +198,7 @@ internal static class WeChatWindows
         window.Focus();
     }
 
-    internal static bool TryFocusLoggedIn(int processId)
+    internal static bool TryFocusLoggedIn(int processId, long? confirmedWindow = null)
     {
         try
         {
@@ -206,21 +206,43 @@ internal static class WeChatWindows
             if (!IsClientName(process.ProcessName))
                 return false;
             using var automation = new UIA3Automation();
-            var window = WeChatAction.FindSignedInWindow(automation, processId, process.MainWindowHandle)?.AsWindow();
+            var preferred = new IntPtr(confirmedWindow ?? 0);
+            if (preferred == IntPtr.Zero || GetWindowThreadProcessId(preferred, out var owner) == 0 || owner != processId)
+                preferred = process.MainWindowHandle;
+            var window = WeChatAction.FindSignedInWindow(automation, processId, preferred)?.AsWindow();
+            const int restoreWindow = 9;
+            if (window is null && confirmedWindow == preferred.ToInt64() && preferred != IntPtr.Zero
+                && WeChatAction.FindMainHwnd(processId) == preferred && (IsIconic(preferred) || !IsWindowVisible(preferred)))
+            {
+                // A minimized main window can hide its signed-in navigation from UI Automation.
+                ShowWindowAsync(preferred, restoreWindow);
+                for (var attempt = 0; attempt < 5 && window is null; attempt++)
+                {
+                    Thread.Sleep(100);
+                    window = WeChatAction.FindSignedInWindow(automation, processId, preferred)?.AsWindow();
+                }
+            }
             if (window is null)
                 return false;
             var handle = window.Properties.NativeWindowHandle.Value;
             if (IsIconic(handle) || !IsWindowVisible(handle))
-            {
-                const int restoreWindow = 9;
                 ShowWindowAsync(handle, restoreWindow);
-            }
             SetForegroundWindow(handle);
-            if (GetForegroundWindow() == handle) return true;
+            if (WaitForForeground(handle)) return true;
             Focus(window);
-            return GetForegroundWindow() == handle;
+            return WaitForForeground(handle);
         }
         catch (Exception) { return false; }
+    }
+
+    private static bool WaitForForeground(IntPtr window)
+    {
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            if (GetForegroundWindow() == window) return true;
+            Thread.Sleep(50);
+        }
+        return GetForegroundWindow() == window;
     }
 
     internal static int CountLoggedIn() => LoggedInProcesses().Length;

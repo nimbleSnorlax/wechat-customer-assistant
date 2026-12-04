@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
 using Microsoft.Extensions.DependencyInjection;
 using WeAutoCommon.Enums;
@@ -56,25 +57,48 @@ internal sealed class BridgeSession : IDisposable
     internal static async Task EnsureConversationList(WeChatClient client)
     {
         var window = client.MainWindow;
-        bool Visible() => window.FindFirstDescendant(condition => condition.ByAutomationId("session_list"))
+        bool Visible() => window.FindFirstDescendant(condition => condition.ByControlType(ControlType.List)
+            .And(condition.ByAutomationId("session_list")))
             ?.Properties.IsOffscreen.ValueOrDefault == false;
         if (Visible()) return;
         var pid = window.Properties.ProcessId.Value;
-        if (!WeChatWindows.IsForeground(pid)) throw new InvalidOperationException("WeChat is not in the foreground.");
-        var navigation = window.FindFirstDescendant(condition => condition.ByAutomationId("MainView.main_tabbar"));
+        if (!WeChatWindows.IsForeground(pid)) throw new OperationCanceledException("WeChat is not in the foreground.");
+
+        // In the compact layout the chat tab can already be selected while the list is hidden.
+        var back = window.FindFirstDescendant(condition => condition.ByControlType(ControlType.Button)
+            .And(condition.ByClassName("mmui::ChatBackwardView")).And(condition.ByAutomationId("button")));
+        if (Usable(back))
+        {
+            SupperMouseKey.CheckDesktopInput();
+            back!.Click();
+            if (await WaitForList()) return;
+        }
+
+        var navigation = WeChatAction.FindNavigationBar(window);
         var chats = navigation?.FindFirstChild(condition => condition.ByControlType(ControlType.Button).And(
             condition.ByName("微信").Or(condition.ByName("聊天")).Or(condition.ByName("Chats"))
                 .Or(condition.ByName("WeChat")).Or(condition.ByName("Weixin"))));
-        if (chats?.IsEnabled != true || chats.Properties.IsOffscreen.ValueOrDefault)
+        if (!Usable(chats))
             throw new InvalidOperationException("The conversation tab is unavailable.");
         SupperMouseKey.CheckDesktopInput();
-        chats.Click();
-        for (var attempt = 0; attempt < 15; attempt++)
+        chats!.Click();
+        if (!await WaitForList())
+            throw new InvalidOperationException("WeChat did not return to its conversation list.");
+
+        static bool Usable(AutomationElement? button) =>
+            button?.IsEnabled == true && !button.Properties.IsOffscreen.ValueOrDefault;
+
+        async Task<bool> WaitForList()
         {
-            if (Visible()) return;
-            await Task.Delay(150);
+            for (var attempt = 0; attempt < 15; attempt++)
+            {
+                if (Visible()) return true;
+                if (!WeChatWindows.IsForeground(pid))
+                    throw new OperationCanceledException("WeChat is not in the foreground.");
+                await Task.Delay(150);
+            }
+            return Visible();
         }
-        throw new InvalidOperationException("WeChat did not return to its conversation list.");
     }
 
     private static bool ValidAlias(string value) => Regex.IsMatch(value ?? "", @"\A[A-Za-z0-9_-]{1,60}\z");

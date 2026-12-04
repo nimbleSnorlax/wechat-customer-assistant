@@ -238,7 +238,7 @@ small, .small { color: var(--muted); font-size: var(--small) }
 .automation-indicator:is([data-state="running"], [data-state="background"], [data-state="analyzing"], [data-state="replying"], [data-state="grouping"]), .status-block[data-ready="true"], .account[data-ready="true"] {
   --status-ink: var(--success); --status-fill: var(--success-fill);
 }
-.automation-indicator:is([data-state="starting"], [data-state="paused"], [data-state="workbench_paused"], [data-state="reply_pending"], [data-state="configuration_required"], [data-state="receive_retrying"], [data-state="wechat_checking"], [data-state="desktop_busy"]) {
+.automation-indicator:is([data-state="starting"], [data-state="paused"], [data-state="workbench_paused"], [data-state="reply_pending"], [data-state="configuration_required"], [data-state="receive_retrying"], [data-state="wechat_checking"], [data-state="contact_retrying"], [data-state="desktop_busy"]) {
   --status-ink: var(--warning); --status-fill: var(--warning-fill);
 }
 .automation-indicator:is([data-state="error"], [data-state="offline"], [data-state="component_missing"]), .status-block.error {
@@ -1905,7 +1905,8 @@ async function waitForUpdate(target) {
 const automationLabels = {
   starting:"正在启动", running:"运行中", paused:"等待微信前台", stopped:"未启动",
   workbench_paused:"已暂停",
-  background:"后台接收中", reply_pending:"有消息待核对", receive_retrying:"接收重试中", wechat_checking:"核对连接中",
+  background:"后台接收中", reply_pending:"等待切到微信", receive_retrying:"接收重试中", wechat_checking:"核对连接中",
+  contact_retrying:"会话核对重试中",
   analyzing:"正在判断建群", replying:"正在处理回复", grouping:"正在处理建群",
   desktop_busy:"等待微信空闲",
   disconnected:"微信未连接", configuration_required:"待补充配置", component_missing:"缺少运行组件",
@@ -1933,7 +1934,8 @@ function paintAutomationStatus(kind) {
   if (indicator.querySelector("b").textContent !== label) indicator.querySelector("b").textContent = label;
   indicator.title = state === "workbench_paused" ? "微信窗口操作已暂停。"
     : state === "paused" ? "把已登录的电脑版微信切到前台后开始监听。"
-    : state === "reply_pending" ? "已在后台接收消息，等待切到微信后核对并发送。"
+    : state === "reply_pending" ? "消息已保留。助手会间隔重试切换到微信窗口。"
+    : state === "contact_retrying" ? "这条消息的会话核对暂未通过，稍后会重试。其他会话可以继续处理。"
     : state === "receive_retrying" ? "本机微信消息暂时读取失败，正在自动重试。"
     : state === "wechat_checking" ? "正在重新核对当前微信账号，待处理消息会保留。"
     : state === "desktop_busy" ? "微信正在执行朋友圈操作，新消息会继续在后台接收。"

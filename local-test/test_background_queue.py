@@ -70,6 +70,9 @@ class BackgroundQueueTests(unittest.TestCase):
     def ack(self, item):
         return server.update_background_message({"eventId": item["eventId"], "customerId": item["customerId"]})
 
+    def focus(self, item):
+        return server.update_background_message(item | {"revision": self.revision}, request_focus=True)["allowed"]
+
     def reply_plan(self, item):
         return server.build_reply_plan(item | {"revision": self.revision, "customerId": item["replyCustomerId"]})
 
@@ -108,6 +111,50 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertIsNone(self.next())
         self.model_reply.assert_not_called()
         self.classify.assert_not_called()
+
+    def test_pending_message_can_try_to_focus_again_without_interrupting_moments(self):
+        self.configure()
+        self.scan()
+        first, second = self.people[:2]
+        self.receive(first, "One pending message", seconds=1)
+        self.scan()
+        item = self.next()
+        self.receive(second, "Another pending message", seconds=2)
+        self.scan()
+        earliest_retry = 100 + server.BACKGROUND_FOCUS_RETRY_DELAY
+        with patch.object(server.time, "monotonic", return_value=100):
+            self.assertTrue(self.focus(item))
+            self.assertFalse(self.focus(item))
+            self.assertFalse(self.focus(self.next()))
+        self.assertEqual(self.next()["customerId"], second)
+        self.ack(self.next())
+        with patch.object(server.time, "monotonic", return_value=earliest_retry):
+            server.MOMENTS_DESKTOP_REQUESTED.set()
+            self.assertFalse(self.focus(item))
+            server.MOMENTS_DESKTOP_REQUESTED.clear()
+            self.assertEqual(self.next()["customerId"], first)
+            self.assertTrue(self.focus(item))
+            self.assertFalse(self.focus(item))
+
+    def test_contact_verification_delay_only_applies_to_the_matching_message(self):
+        self.configure()
+        self.scan()
+        first, second = self.people[:2]
+        self.receive(first, "Contact temporarily unavailable", seconds=1)
+        self.receive(second, "Independent conversation", seconds=2)
+        self.scan()
+        failed = self.next()
+        with patch.object(server.time, "monotonic", return_value=100):
+            server.update_background_message(failed | {"revision": self.revision}, defer=True)
+            self.assertEqual(self.next()["customerId"], second)
+            self.ack(self.next())
+            self.assertIsNone(self.next())
+        with patch.object(server.time, "monotonic", return_value=100 + server.BACKGROUND_DESKTOP_RETRY_DELAY):
+            self.assertEqual(self.next()["eventId"], failed["eventId"])
+            self.receive(first, "Newer message", seconds=3)
+            self.scan()
+            server.update_background_message(failed | {"revision": self.revision}, defer=True)
+            self.assertEqual(self.next()["message"], "Newer message")
 
     def test_while_group_model_is_busy_new_messages_replace_only_their_own_chat(self):
         self.configure(group=True)

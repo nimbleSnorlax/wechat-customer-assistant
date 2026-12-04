@@ -62,6 +62,8 @@ BACKGROUND_SCAN_LOCK = threading.Lock()
 BACKGROUND_DISPATCH_LOCK = threading.Lock()
 BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
 BACKGROUND_MODEL_RETRY_DELAY = 20
+BACKGROUND_DESKTOP_RETRY_DELAY = 20
+BACKGROUND_FOCUS_RETRY_DELAY = 15
 REPLY_LOOKUPS = set()
 REPLY_HOLD_TEXT = "稍等，我对一下手头的资料。"
 REPLY_LOOKUP_FALLBACK = "这个我也说不准。"
@@ -381,7 +383,8 @@ def read_automation_status():
             elif state in ("analyzing", "replying", "grouping"):
                 if now - heartbeat > AUTOMATION_BUSY_HEARTBEAT_SECONDS:
                     state = "offline"
-            elif (state in ("running", "starting", "background", "reply_pending", "receive_retrying", "wechat_checking")
+            elif (state in ("running", "starting", "background", "reply_pending", "receive_retrying", "wechat_checking",
+                            "contact_retrying")
                   and now - heartbeat > AUTOMATION_HEARTBEAT_SECONDS):
                 state = "offline"
             result[kind] = state
@@ -392,6 +395,7 @@ def report_automation_status(value):
     kind = operation_kind(value.get("kind"))
     state = value.get("state")
     if state not in ("starting", "running", "paused", "background", "reply_pending", "receive_retrying", "wechat_checking",
+                     "contact_retrying",
                      "analyzing", "replying", "grouping", "stopped", "disconnected", "configuration_required",
                      "component_missing", "error"):
         raise AppError("自动化状态无效。")
@@ -3273,13 +3277,16 @@ def group_runtime(resolve=False):
     if AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set():
         reply_ready = group_ready = False
     account = request_account()
+    status = STATUS_CACHE[1]
+    process_id = account.get("processId", READER_SETUP.get("pid")) if account else None
     result = {
         "enabled": group["enabled"] or reply["enabled"], "ready": group_ready or reply_ready,
         "groupEnabled": group["enabled"], "replyEnabled": reply["enabled"],
         "groupReady": group_ready, "replyReady": reply_ready, "revision": automation_revision(settings, catalog),
         "backgroundReceive": True,
-        "weChatProcessId": account.get("processId", READER_SETUP.get("pid")) if account else None,
-        "connectionChecking": STATUS_CACHE[1].get("connectionChecking", True),
+        "weChatProcessId": process_id,
+        "connectionChecking": status.get("connectionChecking", True),
+        "weChatWindowHandle": status.get("windowHandle") if process_id and status.get("processId") == process_id else None,
         "replyTags": reply["tags"] if reply["scope"] == "tags" else [],
         "replyTagRule": reply["tagRule"],
     }
@@ -3397,7 +3404,8 @@ def background_action(inbox, settings):
     with BACKGROUND_LOCK:
         waiting = sorted(pending.items(), key=lambda entry: (bool(entry[1].get("focusAttempted")), entry[1]["queuedAt"]))
     for chat, item in waiting:
-        if max(item.get("groupRetryAt", 0), item.get("replyRetryAt", 0)) > time.monotonic():
+        deferred = inbox.get("desktopRetries", {}).get(item["eventId"], 0)
+        if max(item.get("groupRetryAt", 0), item.get("replyRetryAt", 0), deferred) > time.monotonic():
             continue
         group_id = item.get("groupCustomerId")
         judged = False
@@ -3448,7 +3456,7 @@ def background_action(inbox, settings):
     return None
 
 
-def pending_held_reply(revision, profile, sessions, targets):
+def pending_held_reply(revision, profile, sessions, targets, deferred):
     eligible = {target["id"] for target in targets}
     waiting = {row.get("username") for row in sessions if isinstance(row, dict) and row.get("is_group") is False
                and str(row.get("last_message", "")).strip() == REPLY_HOLD_TEXT}
@@ -3461,7 +3469,8 @@ def pending_held_reply(revision, profile, sessions, targets):
             "AND (j.id IS NULL OR j.state='ready') ORDER BY h.rowid DESC", (profile, revision),
         )
         for row in held:
-            if row["chat"] in waiting and row["customer_id"] in eligible and row["id"] not in REPLY_LOOKUPS:
+            if (row["chat"] in waiting and row["customer_id"] in eligible and row["id"] not in REPLY_LOOKUPS
+                    and deferred.get(row["id"], 0) <= time.monotonic()):
                 return {"customerId": row["customer_id"], "replyCustomerId": row["customer_id"],
                         "eventId": row["id"], "message": "", "lastTextHash": row["incoming_hash"],
                         "focusAttempted": True, "holdText": REPLY_HOLD_TEXT, "resumeReply": True}
@@ -3519,7 +3528,8 @@ def collect_background_messages(inbox):
                     "SELECT id FROM reply_jobs WHERE state='ready' AND revision=?", (revision,))}
             with BACKGROUND_LOCK:
                 inbox.update(revision=key, started=now, seen={}, pending={}, contacts={},
-                             ownerAlias=owner_alias, ownerName=owner_name, adviserAccounts={}, readyAtStart=ready_at_start)
+                             ownerAlias=owner_alias, ownerName=owner_name, adviserAccounts={},
+                             readyAtStart=ready_at_start, desktopRetries={}, focusRetryAt=0.0)
         with BACKGROUND_LOCK:
             inbox["sessions"] = sessions
         ready_at_start = inbox["readyAtStart"]
@@ -3660,29 +3670,55 @@ def next_background_message(revision):
             if inbox["revision"] != (revision, profile):
                 return None
             sessions = inbox.get("sessions", [])
+            deferred = inbox.get("desktopRetries", {})
+            now = time.monotonic()
+            for event, retry_at in tuple(deferred.items()):
+                if retry_at <= now:
+                    del deferred[event]
         action = background_action(inbox, settings)
         reply = settings["reply"]
         if action is None and reply["enabled"] and reply["mode"] == "model":
-            return pending_held_reply(revision, profile, sessions, reply_targets(reply))
+            return pending_held_reply(revision, profile, sessions, reply_targets(reply), deferred)
         return action
     finally:
         BACKGROUND_DISPATCH_LOCK.release()
 
 
-def update_background_message(value, request_focus=False):
+def update_background_message(value, request_focus=False, defer=False):
     with BACKGROUND_LOCK:
         active = BACKGROUND_INBOX["revision"]
         pending = BACKGROUND_INBOX["pending"]
+        event = value.get("eventId")
         target_id = text_field(value.get("customerId"), 128, "触发联系人", True)
         chat = next((chat for chat, item in pending.items()
-                     if item["customerId"] == target_id and item["eventId"] == value.get("eventId")), None)
+                     if item["customerId"] == target_id and item["eventId"] == event), None)
         if request_focus:
             revision = value.get("revision")
-            if (chat is None or pending[chat].get("focusAttempted") or WORKBENCH_EXIT.is_set() or AUTOMATION_PAUSED.is_set()
-                    or not active or active[0] != revision or automation_revision(read_settings()) != revision):
+            now = time.monotonic()
+            if (now < BACKGROUND_INBOX.get("focusRetryAt", 0) or WORKBENCH_EXIT.is_set() or AUTOMATION_PAUSED.is_set()
+                    or MOMENTS_DESKTOP_REQUESTED.is_set() or active != (revision, history_profile())
+                    or automation_revision(read_settings()) != revision):
                 return {"allowed": False}
-            pending[chat]["focusAttempted"] = True
+            if chat is None:
+                if value.get("resumeReply") is not True:
+                    return {"allowed": False}
+                with closing(database()) as connection:
+                    held = connection.execute(
+                        "SELECT 1 FROM reply_holds WHERE id=? AND customer_id=? AND profile=? AND revision=?",
+                        (event, target_id, active[1], revision),
+                    ).fetchone()
+                if not held:
+                    return {"allowed": False}
+            else:
+                pending[chat]["focusAttempted"] = True
+            BACKGROUND_INBOX["focusRetryAt"] = now + BACKGROUND_FOCUS_RETRY_DELAY
             return {"allowed": True}
+        if defer:
+            if (isinstance(event, str) and re.fullmatch(r"[a-f0-9]{64}", event)
+                    and active == (value.get("revision"), history_profile())
+                    and (chat is not None or value.get("resumeReply") is True)):
+                BACKGROUND_INBOX.setdefault("desktopRetries", {})[event] = time.monotonic() + BACKGROUND_DESKTOP_RETRY_DELAY
+            return {"ok": True}
         if chat is not None:
             del pending[chat]
     return {"ok": True}
@@ -4016,6 +4052,7 @@ def monitor_group_worker(stop, port):
                     env.pop("WECHAT_UPDATE_GITHUB_TOKEN", None)
                     child_token = GROUP_WORKER_TOKEN
                     env["WECHAT_GROUP_WORKER_TOKEN"] = child_token
+                    env.setdefault("WECHAT_ASSISTANT_WORKER_TRACE", str(DATA / "automation-worker.log"))
                     with SDK_WINDOW_LOCK:
                         if stop.is_set():
                             return
@@ -4709,6 +4746,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(update_background_message(self.payload(), request_focus=True))
             if method == "POST" and path == "/api/group-worker/background-ack":
                 return self.reply(update_background_message(self.payload()))
+            if method == "POST" and path == "/api/group-worker/background-defer":
+                return self.reply(update_background_message(self.payload(), defer=True))
             if method == "POST" and path == "/api/group-worker/state":
                 return self.reply(report_automation_status(self.payload()))
             if method == "POST" and path == "/api/group-worker/reply-plan":

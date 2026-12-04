@@ -1,11 +1,13 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
+using FlaUI.Core.Exceptions;
 using FlaUI.Core.Input;
 using WeAutoCommon.Enums;
 using WeAutoCommon.Models;
@@ -25,9 +27,10 @@ internal static class GroupWorker
 
     private sealed record Config(bool Enabled, bool Ready, bool GroupReady, bool ReplyReady,
         string Revision, string OwnerAlias, Assignment[] Customers, Contact[] ReplyTargets,
-        string[]? ReplyTags, string? ReplyTagRule, bool BackgroundReceive, int? WeChatProcessId, bool ConnectionChecking);
+        string[]? ReplyTags, string? ReplyTagRule, bool BackgroundReceive, int? WeChatProcessId, bool ConnectionChecking,
+        long? WeChatWindowHandle);
     private sealed record Candidate(string CustomerId, string EventId, string Message, string LastTextHash,
-        string? GroupCustomerId = null, string? ReplyCustomerId = null, bool FocusAttempted = false,
+        string? GroupCustomerId = null, string? ReplyCustomerId = null,
         string? HoldText = null, bool ResumeReply = false);
     private sealed record FocusDecision(bool Allowed);
     private sealed record DeliveryDecision(bool Allowed, string? ImagePath);
@@ -205,9 +208,7 @@ internal static class GroupWorker
         }
         catch (Exception error)
         {
-            var method = new System.Diagnostics.StackTrace(error).GetFrame(0)?.GetMethod()?.Name;
-            var status = error is HttpRequestException { StatusCode: { } code } ? $" HTTP {(int)code}" : "";
-            TraceWorker($"{stage}: {error.GetType().Name}{status} ({method})");
+            TraceWorkerError(stage, error);
             try
             {
                 if (config is not null)
@@ -221,113 +222,159 @@ internal static class GroupWorker
     private static async Task<int> RunBackground(HttpClient api, Config config, CancellationToken stopping,
         Action<string> setStage)
     {
-        while (await ReadWorkerState<Config>(api, "config", stopping) is { Ready: true } current &&
-               current.Revision == config.Revision)
+        var stage = "read-config";
+        void ReportStage(string value)
         {
-            if (current.ConnectionChecking)
-            {
-                await SetStates(api, config, "wechat_checking");
-                await Task.Delay(BackgroundPollInterval, stopping);
-                continue;
-            }
-
-            setStage("read-background-message");
-            Candidate? incoming;
+            stage = value;
+            setStage(value);
+        }
+        while (!stopping.IsCancellationRequested)
+        {
             try
             {
-                incoming = await ReadWorkerState<Candidate>(api, "background-message?revision=" + config.Revision, stopping);
-            }
-            catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.ServiceUnavailable)
-            {
-                await SetStates(api, config, "receive_retrying");
-                await Task.Delay(BackgroundPollInterval, stopping);
-                continue;
-            }
-            if (incoming is null)
-            {
-                await SetStates(api, config, "background");
-                await Task.Delay(BackgroundPollInterval, stopping);
-                continue;
-            }
-
-            setStage("detect-wechat");
-            if (current.WeChatProcessId is not int wechatProcess || WeChatWindows.LoggedInProcess() != wechatProcess)
-            {
-                await SetStates(api, config, "wechat_checking");
-                await Task.Delay(BackgroundPollInterval, stopping);
-                continue;
-            }
-            if (incoming is { FocusAttempted: false } && !WeChatWindows.IsForeground(wechatProcess))
-            {
-                using var response = await SendJson(api, "background-focus",
-                    new { incoming.CustomerId, incoming.EventId, config.Revision }, stopping);
-                response.EnsureSuccessStatusCode();
-                var decision = await response.Content.ReadFromJsonAsync<FocusDecision>(cancellationToken: stopping);
-                if (decision?.Allowed == true && !WeChatWindows.IsForeground(wechatProcess)
-                    && !WeChatWindows.TryFocusLoggedIn(wechatProcess))
-                    TraceWorker("Could not bring WeChat to the foreground; keeping the message pending.");
-            }
-            if (!WeChatWindows.IsForeground(wechatProcess))
-            {
-                if (config.ReplyReady)
-                    await Post(api, "state", new { kind = "reply", state = incoming.ReplyCustomerId is null
-                        && incoming.GroupCustomerId is not null ? "background" : "reply_pending" });
-                if (config.GroupReady)
-                    await Post(api, "state", new { kind = "group", state = incoming.GroupCustomerId is null
-                        ? "background" : "reply_pending" });
-            }
-            else
-            {
-                setStage("resolve-contacts");
-                var resolved = await ReadWorkerState<Config>(api, "config?resolve=1", stopping);
-                if (resolved is not { Ready: true, BackgroundReceive: true } || resolved.Revision != config.Revision)
+                ReportStage("read-config");
+                var current = await ReadWorkerState<Config>(api, "config", stopping);
+                if (current is not { Ready: true } || current.Revision != config.Revision)
                     break;
-                if (resolved.ConnectionChecking || resolved.WeChatProcessId != wechatProcess ||
-                    !WeChatWindows.IsForeground(wechatProcess))
+                if (current.ConnectionChecking)
+                    await SetStates(api, config, "wechat_checking");
+                else if (await ProcessBackgroundMessage(api, current, stopping, ReportStage))
                     continue;
-                var groupId = incoming.GroupCustomerId;
-                var replyId = incoming.ReplyCustomerId ?? (groupId is null ? incoming.CustomerId : null);
-                var assignment = resolved.Customers.SingleOrDefault(target => target.Id == groupId);
-                var contact = resolved.ReplyTargets.SingleOrDefault(target => target.Id == replyId);
-                if (assignment is null && contact is null)
-                {
-                    await Post(api, "background-ack", new { incoming.CustomerId, incoming.EventId });
-                    continue;
-                }
-
-                SupperMouseKey.CanUseDesktopInput = () => WeChatWindows.IsForeground(wechatProcess);
-                setStage("connect-wechat");
-                using var session = BridgeSession.Open(wechatProcess);
-                setStage("verify-wechat-account");
-                if (!string.Equals(session.Client.Alias, resolved.OwnerAlias, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("The local history account and current WeChat account do not match.");
-                var grouped = false;
-                if (assignment is not null)
-                {
-                    await Post(api, "state", new { kind = "group", state = "grouping" });
-                    grouped = await HandleCandidate(api, session.Client, resolved,
-                        incoming with { CustomerId = assignment.Id }, stopping);
-                }
-                setStage("verify-and-reply");
-                var complete = grouped || contact is null;
-                if (!complete && contact is not null)
-                {
-                    await Post(api, "state", new { kind = "reply", state = "replying" });
-                    complete = await HandleReply(api, session.Client, resolved, contact,
-                        incoming with { CustomerId = contact.Id }, stopping, wechatProcess);
-                }
-                if (complete)
-                {
-                    await Post(api, "background-ack", new { incoming.CustomerId, incoming.EventId });
-                    continue;
-                }
             }
-
+            catch (Exception error) when (WorkbenchInterrupted(error, stopping))
+            {
+                TraceWorkerError(stage, error);
+                try { await SetStates(api, config, "receive_retrying"); }
+                catch (Exception statusError) when (WorkbenchInterrupted(statusError, stopping)) { }
+            }
             await Task.Delay(BackgroundPollInterval, stopping);
         }
         await SetStates(api, config, "stopped");
         return 0;
     }
+
+    private static async Task<bool> ProcessBackgroundMessage(HttpClient api, Config config, CancellationToken stopping,
+        Action<string> setStage)
+    {
+        setStage("read-background-message");
+        var incoming = await ReadWorkerState<Candidate>(api, "background-message?revision=" + config.Revision, stopping);
+        if (incoming is null)
+        {
+            await SetStates(api, config, "background");
+            return false;
+        }
+
+        setStage("detect-wechat");
+        if (config.WeChatProcessId is not int wechatProcess)
+        {
+            await SetStates(api, config, "wechat_checking");
+            return false;
+        }
+        if (!WeChatWindows.IsForeground(wechatProcess))
+        {
+            using var response = await SendJson(api, "background-focus",
+                new { incoming.CustomerId, incoming.EventId, incoming.ResumeReply, config.Revision }, stopping);
+            response.EnsureSuccessStatusCode();
+            var decision = await response.Content.ReadFromJsonAsync<FocusDecision>(cancellationToken: stopping);
+            if (decision?.Allowed == true && !WeChatWindows.IsForeground(wechatProcess)
+                && !WeChatWindows.TryFocusLoggedIn(wechatProcess, config.WeChatWindowHandle))
+                TraceWorker("Could not bring WeChat to the foreground; keeping the message pending.");
+        }
+        if (!WeChatWindows.IsForeground(wechatProcess))
+        {
+            if (config.ReplyReady)
+                await Post(api, "state", new { kind = "reply", state = incoming.ReplyCustomerId is null
+                    && incoming.GroupCustomerId is not null ? "background" : "reply_pending" });
+            if (config.GroupReady)
+                await Post(api, "state", new { kind = "group", state = incoming.GroupCustomerId is null
+                    ? "background" : "reply_pending" });
+            return false;
+        }
+        setStage("resolve-contacts");
+        Config? resolved;
+        try { resolved = await ReadWorkerState<Config>(api, "config?resolve=1", stopping); }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Conflict)
+        {
+            TraceWorkerError("resolve-contacts", error);
+            await SetStates(api, config, "wechat_checking");
+            return false;
+        }
+        if (resolved is not { Ready: true, BackgroundReceive: true, ConnectionChecking: false }
+            || resolved.Revision != config.Revision || resolved.WeChatProcessId != wechatProcess
+            || !WeChatWindows.IsForeground(wechatProcess))
+            return false;
+        var groupId = incoming.GroupCustomerId;
+        var replyId = incoming.ReplyCustomerId ?? (groupId is null ? incoming.CustomerId : null);
+        var assignment = resolved.Customers.SingleOrDefault(target => target.Id == groupId);
+        var contact = resolved.ReplyTargets.SingleOrDefault(target => target.Id == replyId);
+        if (assignment is null && contact is null)
+        {
+            await Post(api, "background-ack", new { incoming.CustomerId, incoming.EventId });
+            return true;
+        }
+
+        SupperMouseKey.CanUseDesktopInput = () => WeChatWindows.IsForeground(wechatProcess);
+        var kind = assignment is null ? "reply" : "group";
+        var accountVerified = false;
+        setStage("connect-wechat");
+        try
+        {
+            if (WeChatWindows.LoggedInProcess() != wechatProcess)
+            {
+                await SetStates(api, config, "wechat_checking");
+                return false;
+            }
+            using var session = BridgeSession.Open(wechatProcess);
+            if (!string.Equals(session.Client.Alias, resolved.OwnerAlias, StringComparison.OrdinalIgnoreCase))
+            {
+                TraceWorker("The local history account and current WeChat account do not match.");
+                await SetStates(api, config, "wechat_checking");
+                return false;
+            }
+            accountVerified = true;
+            var grouped = false;
+            if (assignment is not null)
+            {
+                setStage("verify-and-group");
+                await Post(api, "state", new { kind = "group", state = "grouping" });
+                grouped = await HandleCandidate(api, session.Client, resolved,
+                    incoming with { CustomerId = assignment.Id }, stopping);
+            }
+            if (!grouped && contact is not null)
+            {
+                kind = "reply";
+                setStage("verify-and-reply");
+                await Post(api, "state", new { kind, state = "replying" });
+                if (!await HandleReply(api, session.Client, resolved, contact,
+                    incoming with { CustomerId = contact.Id }, stopping, wechatProcess))
+                    return false;
+            }
+            await Post(api, "background-ack", new { incoming.CustomerId, incoming.EventId });
+            return true;
+        }
+        catch (Exception error) when (DesktopInterrupted(error, stopping))
+        {
+            TraceWorkerError(accountVerified ? $"verify-and-{kind}" : "connect-wechat", error);
+            if (!accountVerified)
+            {
+                await SetStates(api, config, "wechat_checking");
+                return false;
+            }
+            await Post(api, "background-defer", new { incoming.CustomerId, incoming.EventId, incoming.ResumeReply, config.Revision });
+            await Post(api, "state", new { kind, state = WeChatWindows.IsForeground(wechatProcess)
+                ? "contact_retrying" : "reply_pending" });
+            return false;
+        }
+    }
+
+    private static bool WorkbenchInterrupted(Exception error, CancellationToken stopping) =>
+        !stopping.IsCancellationRequested && (error is IOException or OperationCanceledException { InnerException: TimeoutException }
+            || error is HttpRequestException http && (http.StatusCode is null or HttpStatusCode.Conflict
+                || (int)http.StatusCode.GetValueOrDefault() >= 500));
+
+    private static bool DesktopInterrupted(Exception error, CancellationToken stopping) =>
+        error is FlaUIException or COMException or InvalidOperationException
+        || !stopping.IsCancellationRequested && error is OperationCanceledException and not { InnerException: TimeoutException };
 
     private static async Task<FriendInfo> VerifyContact(WeChatClient client, Contact expected)
     {
@@ -420,9 +467,23 @@ internal static class GroupWorker
         Console.Error.WriteLine($"WeChat worker: {message}");
         if (Environment.GetEnvironmentVariable("WECHAT_ASSISTANT_WORKER_TRACE") is not { Length: > 0 } path)
             return;
-        try { File.AppendAllText(path, $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}"); }
+        try
+        {
+            var log = new FileInfo(path);
+            if (log.Exists && log.Length >= 128 * 1024)
+                File.Move(path, path + ".previous", overwrite: true);
+            File.AppendAllText(path, $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}");
+        }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+
+    private static void TraceWorkerError(string stage, Exception error)
+    {
+        var frame = new System.Diagnostics.StackTrace(error).GetFrame(0)?.GetMethod();
+        var method = frame?.Name == "MoveNext" ? frame.DeclaringType?.Name : frame?.Name;
+        var status = error is HttpRequestException { StatusCode: { } code } ? $" HTTP {(int)code}" : "";
+        TraceWorker($"{stage}: {error.GetType().Name}{status} ({method})");
     }
     private static Task Result(HttpClient api, Plan plan, string state, string[]? members = null, string? actualGroupName = null) =>
         Post(api, "result", new { plan.Id, state, members, actualGroupName, completedAt = DateTimeOffset.Now.ToString("O") });
@@ -469,9 +530,9 @@ internal static class GroupWorker
         var plan = responsePlan.Plan;
         if (plan is null) return true;
         if (wechatProcess is int processId && !WeChatWindows.IsForeground(processId)
-            && !WeChatWindows.TryFocusLoggedIn(processId))
+            && !WeChatWindows.TryFocusLoggedIn(processId, config.WeChatWindowHandle))
         {
-            await SetStates(api, config, "reply_pending");
+            await Post(api, "state", new { kind = "reply", state = "reply_pending" });
             return false;
         }
 
@@ -558,10 +619,17 @@ internal static class GroupWorker
             TraceWorker("Reply delivery confirmed.");
             return true;
         }
-        catch
+        catch (Exception error)
         {
             if (started)
+            {
                 await Acknowledge("uncertain");
+                if (config.BackgroundReceive && DesktopInterrupted(error, stopping))
+                {
+                    TraceWorkerError("reply-delivery-unconfirmed", error);
+                    return true;
+                }
+            }
             throw;
         }
         finally
@@ -622,8 +690,10 @@ internal static class GroupWorker
     private static bool AllowsReplyTags(Config config, FriendInfo contact)
     {
         if (config.ReplyTags is not { Length: > 0 } tags) return true;
+        if (!contact.LabelsRead)
+            throw new InvalidOperationException("The WeChat contact tags could not be verified.");
         var matches = contact.Lable.Select(tag => tag.Trim()).Intersect(tags, StringComparer.Ordinal).Any();
-        return config.ReplyTagRule == "exclude" ? contact.LabelsRead && !matches : matches;
+        return config.ReplyTagRule == "exclude" ? !matches : matches;
     }
 
     private static async Task<bool> IsLatestIncoming(WeChatClient client, Contact target, Candidate incoming)
@@ -673,15 +743,27 @@ internal static class GroupWorker
             await Result(api, plan, "cancelled");
             return true;
         }
-        await CreateGroupAndWelcome(client, target.Name, adviser.Name, plan.GroupName, plan.Welcome,
-            async () =>
-            {
-                await VerifyContact(client, adviser);
-                await VerifyContact(client, target);
-                return !config.BackgroundReceive || await IsLatestIncoming(client, target, incoming);
-            },
-            () => stopping.IsCancellationRequested ? Task.FromResult(false) : StillCurrent(api, config.Revision),
-            step => Result(api, plan, step.State, step.Members, step.GroupName));
+        var creationAttempted = false;
+        try
+        {
+            await CreateGroupAndWelcome(client, target.Name, adviser.Name, plan.GroupName, plan.Welcome,
+                async () =>
+                {
+                    await VerifyContact(client, adviser);
+                    await VerifyContact(client, target);
+                    return !config.BackgroundReceive || await IsLatestIncoming(client, target, incoming);
+                },
+                () => stopping.IsCancellationRequested ? Task.FromResult(false) : StillCurrent(api, config.Revision),
+                step =>
+                {
+                    creationAttempted |= step.State != "cancelled";
+                    return Result(api, plan, step.State, step.Members, step.GroupName);
+                });
+        }
+        catch (Exception error) when (config.BackgroundReceive && creationAttempted && DesktopInterrupted(error, stopping))
+        {
+            TraceWorkerError("group-delivery-unconfirmed", error);
+        }
         return true;
     }
 
@@ -689,12 +771,14 @@ internal static class GroupWorker
         string requestedName, string welcome, Func<Task<bool>> prepareContacts, Func<Task<bool>> mayContinue,
         Func<GroupProgress, Task> report)
     {
-        await client.PauseMessageListener();
+        var listenerPaused = false;
         var actionStarted = false;
         var created = false;
         var welcomeSent = false;
         try
         {
+            await client.PauseMessageListener();
+            listenerPaused = true;
             if (!await prepareContacts() || !await mayContinue())
             {
                 await report(new("cancelled"));
@@ -759,7 +843,7 @@ internal static class GroupWorker
         }
         finally
         {
-            await client.ResumeMessageListener();
+            if (listenerPaused) await client.ResumeMessageListener();
         }
     }
 
