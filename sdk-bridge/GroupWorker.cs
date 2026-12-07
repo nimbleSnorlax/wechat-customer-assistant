@@ -10,6 +10,7 @@ using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
 using FlaUI.Core.Exceptions;
 using FlaUI.Core.Input;
+using TextBox = FlaUI.Core.AutomationElements.TextBox;
 using WeAutoCommon.Enums;
 using WeAutoCommon.Models;
 using WeChatAuto.Components;
@@ -409,7 +410,10 @@ internal static class GroupWorker
         SupperMouseKey.CheckDesktopInput();
         var selected = await BridgeSession.FindContact(client, expected.Name);
         if (selected is null || !string.Equals(selected.WxId, expected.Alias, StringComparison.OrdinalIgnoreCase))
+        {
+            if (selected is not null) TraceWorker("Contact lookup: account ID did not match.");
             throw new InvalidOperationException("The configured contact is not uniquely verifiable.");
+        }
         return selected;
     }
 
@@ -506,7 +510,7 @@ internal static class GroupWorker
         catch (JsonException) { return null; }
     }
 
-    private static void TraceWorker(string message)
+    internal static void TraceWorker(string message)
     {
         Console.Error.WriteLine($"WeChat worker: {message}");
         if (Environment.GetEnvironmentVariable("WECHAT_ASSISTANT_WORKER_TRACE") is not { Length: > 0 } path)

@@ -66,12 +66,17 @@ internal sealed class BridgeSession : IDisposable
         if (header.Title != name || header.HeaderType is not (ChatType.好友 or ChatType.企业微信))
         {
             await EnsureConversationList(client);
-            if (!await client.SearchFriend(name)) return null;
+            if (!await client.SearchFriend(name)) { GroupWorker.TraceWorker("Contact lookup: conversation not found."); return null; }
             header = await client.GetTitle();
         }
         if (header.HeaderType is not (ChatType.好友 or ChatType.企业微信) || header.Title != name)
+        {
+            GroupWorker.TraceWorker("Contact lookup: conversation header does not match.");
             return null;
-        return await client.MessageMonitor.ReadCurrentFriendInfo(header);
+        }
+        var contact = await client.MessageMonitor.ReadCurrentFriendInfo(header);
+        if (contact is null) GroupWorker.TraceWorker("Contact lookup: profile could not be read.");
+        return contact;
     }
 
     internal static async Task EnsureConversationList(WeChatClient client)
