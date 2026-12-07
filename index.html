@@ -718,7 +718,7 @@ legend { margin-block-end: .5rem }
       <p class="small automation-feedback" id="automation-feedback" role="status"></p>
       <div class="update-strip" id="installed-update-notice" hidden>
         <strong id="installed-update-text" role="status"></strong>
-        <button type="button" class="btn sm" id="dismiss-installed-update" aria-label="关闭更新完成提示">关闭</button>
+        <button type="button" class="btn sm" id="dismiss-installed-update" aria-label="关闭更新提示">关闭</button>
       </div>
       <div class="update-strip" id="history-notice" hidden>
         <span class="history-spinner" id="history-notice-spinner" aria-hidden="true" hidden></span>
@@ -1833,6 +1833,8 @@ function paintVersionControl() {
   note("latest-version",latest);
   $("latest-version").hidden = !latest;
 }
+let bridgeUpdateTimer;
+let updateNoticeKey = "";
 async function loadInstalledVersion() {
   try {
     const status = await request("/api/update/status");
@@ -1841,16 +1843,28 @@ async function loadInstalledVersion() {
       paintVersionControl();
     }
     showInstalledUpdateNotice(status);
-  } catch { /* The update check can also supply the installed version. */ }
+  } catch {
+    if (updateNoticeKey.startsWith("component_pending:")) {
+      clearTimeout(bridgeUpdateTimer);
+      bridgeUpdateTimer = setTimeout(loadInstalledVersion, 5000);
+    }
+  }
 }
 function showInstalledUpdateNotice(status) {
-  const version = status.result?.state === "installed" && status.result.version === status.current ? status.current : "";
-  if (!version || sessionStorage.getItem("dismissed-installed-update") === version) return;
-  note("installed-update-text", "已更新到 v" + version);
-  $("installed-update-notice").hidden = false;
+  const state = status.result?.state;
+  if (status.result?.version !== status.current || !["installed", "component_pending"].includes(state)) return;
+  clearTimeout(bridgeUpdateTimer);
+  const pending = state === "component_pending";
+  if (pending) bridgeUpdateTimer = setTimeout(loadInstalledVersion, 5000);
+  updateNoticeKey = state + ":" + status.current;
+  const dismissed = sessionStorage.getItem("dismissed-installed-update");
+  $("installed-update-notice").hidden = dismissed === updateNoticeKey || (!pending && dismissed === status.current);
+  note("installed-update-text", pending
+    ? "工作台已更新到 v" + status.current + "，正在准备微信组件"
+    : "已更新到 v" + status.current);
 }
 $("dismiss-installed-update").addEventListener("click", () => {
-  sessionStorage.setItem("dismissed-installed-update",installedVersion);
+  sessionStorage.setItem("dismissed-installed-update",updateNoticeKey);
   $("installed-update-notice").hidden = true;
 });
 async function checkUpdate(manual = false) {
@@ -2484,6 +2498,29 @@ function renderOperation(item, kind) {
   }
   const name = kind === "reply" ? item.recipient : item.groupName;
   heading.append(element("strong","",privacy ? (kind === "reply" ? "接收方已隐藏" : "群名已隐藏") : name),date);
+  if (item.outcome) {
+    const message = item.outcome === "notCreated" ? "已确认未建群。该客户下次申请时可重新建群。"
+      : kind === "reply" ? "回复发送结果待核对，请查看微信聊天。"
+      : "建群结果待核对，请先在微信中确认。";
+    record.append(heading, element("p","operation-text",message));
+    if (kind === "group" && item.outcome === "uncertain") {
+      const resolve = element("button","btn sm","确认未建群");
+      resolve.type = "button";
+      resolve.addEventListener("click", async () => {
+        if (!window.confirm("请先在微信中核对。确认该群未创建后，才能允许此客户下次重新建群。")) return;
+        resolve.disabled = true;
+        try {
+          await jsonRequest("/api/operation-records/" + item.id + "/confirm-no-group", "POST", {});
+          await loadOperationRecords();
+        } catch(error) {
+          note("record-count",error.message || "暂时无法保存核对结果。",true);
+          resolve.disabled = false;
+        }
+      });
+      record.append(resolve);
+    }
+    return record;
+  }
   const copy = kind === "reply"
     ? (privacy ? "回复内容已隐藏" : item.reply)
     : (privacy ? "已隐藏 " + item.members.length + " 位成员" :
@@ -2527,11 +2564,11 @@ async function loadOperationRecords(append = false, quiet = false) {
     const total = $("operation-list").childElementCount;
     $("record-empty").hidden = total > 0;
     const labels = {
-      reply:["自动回复","助手成功发出的自动回复会显示在这里。"],
-      group:["建群","助手成功创建的群和成员名单会显示在这里。"],
+      reply:["自动回复","已发出的回复和待核对的发送结果会显示在这里。"],
+      group:["建群","建群结果、群成员和待核对的记录会显示在这里。"],
       moments:["朋友圈","立即执行和定时执行的结果会显示在这里。"]
     };
-    note("record-count",total ? "显示 " + total + " 条" + (kind === "moments" ? "运行记录" : "成功记录") : labels[kind][0]);
+    note("record-count",total ? "显示 " + total + " 条运行记录" : labels[kind][0]);
     note("record-empty-title","暂无" + labels[kind][0] + "记录");
     note("record-empty-text",labels[kind][1]);
   } catch(error) {

@@ -65,6 +65,24 @@ class WeChatConnectionTests(unittest.TestCase):
         self.assertIsNone(server.ACTIVE_ACCOUNT)
         self.assertEqual(server.STATUS_CACHE[1]["windows"], 0)
 
+    def test_same_process_in_tray_preserves_connection_and_rechecks_new_window(self):
+        hidden = {"windows": 0, "clientProcessIds": [41, 63], "inactiveMainWindows": [], "trayOnlyProcessIds": [41]}
+        for now in (108, 116, 124, 180):
+            server.apply_wechat_probe(hidden, now, False)
+            self.assertIs(server.ACTIVE_ACCOUNT, self.account)
+            self.assertTrue(server.STATUS_CACHE[1]["windowInBackground"])
+            self.assertFalse(server.STATUS_CACHE[1]["connectionChecking"])
+        self.worker_setup.assert_not_called()
+        server.apply_wechat_probe(self.initial | {"windowHandle": 99}, 188, False)
+        self.assertIsNone(server.ACTIVE_ACCOUNT)
+        self.assertEqual(server.READER_SETUP["state"], "preparing")
+
+    def test_multiple_tray_clients_do_not_extend_the_binding(self):
+        hidden = {"windows": 0, "clientProcessIds": [41, 63], "inactiveMainWindows": [], "trayOnlyProcessIds": [41, 63]}
+        for now in (108, 116, 124):
+            server.apply_wechat_probe(hidden, now, False)
+        self.assertIsNone(server.ACTIVE_ACCOUNT)
+
     def test_closed_process_disconnects_immediately(self):
         server.apply_wechat_probe({"windows": 0, "clientProcessIds": [63]}, 108, False)
         self.assertIsNone(server.ACTIVE_ACCOUNT)
@@ -197,6 +215,23 @@ class WeChatConnectionTests(unittest.TestCase):
             self.assertTrue(server.prepare_managed_bridge(stop))
             self.assertEqual(server.SDK.parent.name, server.release_update.BRIDGE_VERSION)
         self.assertEqual(attempts, 2)
+
+    def test_update_waits_for_managed_bridge_before_displaying_installed(self):
+        home = Path(self.enterContext(TemporaryDirectory()))
+        bundled = home / ".run" / "sdk"
+        bundled.mkdir(parents=True)
+        old = bundled / "WeChatBridge.dll"
+        new = home / "new-bridge.dll"
+        old.touch()
+        new.touch()
+        server.release_update.write_json(server.release_update.update_dir(home) / "result.json",
+                                         {"state": "installed", "version": server.APP_VERSION})
+        with (patch.multiple(server, APP_HOME=home, ROOT=home / "updated", MANAGED_UPDATE=True,
+                             SDK=old, DOTNET=Path(sys.executable)),
+              patch.object(server.release_update, "bridge_ready", return_value=False)):
+            self.assertEqual(server.update_status()["result"]["state"], "component_pending")
+            with patch.object(server, "SDK", new):
+                self.assertEqual(server.update_status()["result"]["state"], "installed")
 
 
 if __name__ == "__main__":

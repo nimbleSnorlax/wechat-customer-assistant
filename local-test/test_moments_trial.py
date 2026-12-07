@@ -449,6 +449,44 @@ class MomentsLikeTests(unittest.TestCase):
             server.maybe_schedule_moments(scheduled_time + timedelta(minutes=3))
             self.assertEqual(len(self.wait_for_records()), 1)
 
+    def test_scheduled_moments_catch_up_and_retry_confirmed_pre_click_failure(self):
+        self.save(scheduled=True)
+        due = datetime.now().replace(hour=9, minute=30, second=0, microsecond=0)
+        recovered = due + timedelta(minutes=15)
+        settings = {"groups": [{"id": "source@chatroom", "name": "Source"}], "visibility": "public",
+                    "scheduleEnabled": True, "scheduleTime": "09:30", "dailyLimit": 1}
+        tasks = (server.MOMENTS_RUN_LOCK, server.MOMENTS_LIKE_RUN_LOCK)
+
+        def wait_for_tasks():
+            deadline = time.monotonic() + 3
+            while any(task.locked() for task in tasks) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(any(task.locked() for task in tasks))
+            return server.operation_records("moments", "")["items"]
+
+        with (patch.object(server, "moments_settings", return_value=settings),
+              patch.object(server, "process_moments_group", side_effect=[
+                  {"state": "blocked", "candidates": 1, "published": []},
+                  {"state": "published", "candidates": 1, "published": ["fixture"]},
+              ]) as publish,
+              patch.object(server, "scan_moments_like_posts", side_effect=[
+                  server.MomentsDeliveryBlocked("WeChat window unavailable"), [],
+              ]) as scan):
+            with patch.object(server, "STATUS_CACHE", (0, {"connectionChecking": True})):
+                server.maybe_schedule_moments(due)
+            self.assertEqual(wait_for_tasks(), [])
+            with patch.object(server, "moments_timestamp", return_value=recovered.astimezone().isoformat()):
+                server.maybe_schedule_moments(recovered)
+                self.assertEqual([entry["state"] for entry in wait_for_tasks()], ["blocked", "blocked"])
+            server.maybe_schedule_moments(recovered + timedelta(seconds=5))
+            self.assertEqual(len(wait_for_tasks()), 2)
+            server.maybe_schedule_moments(recovered + timedelta(seconds=server.MOMENTS_SCHEDULE_RETRY_SECONDS + 1))
+            self.assertEqual(sorted(entry["state"] for entry in wait_for_tasks()),
+                             ["blocked", "blocked", "empty", "published"])
+            server.maybe_schedule_moments(recovered + timedelta(hours=1))
+            self.assertEqual(len(wait_for_tasks()), 4)
+            self.assertEqual((publish.call_count, scan.call_count), (2, 2))
+
     def test_invalid_review_cannot_send_likes(self):
         self.save()
         self.model.return_value = '{"approve":[{"id":99,"evidence":"不属于本轮"}]}'
@@ -549,6 +587,30 @@ class WeChatWindowSetupTests(unittest.TestCase):
             with self.assertRaises(MomentsDeliveryBlocked):
                 server.run_moments_desktop("test", "like", [], 5)
         native.assert_not_called()
+
+    def test_moments_uses_shared_tray_recovery_and_checks_window_before_running(self):
+        account = {"processId": 44}
+        main = {"processId": 44, "windowHandle": 82}
+        hidden = {"windows": 0, "trayOnlyProcessIds": [44]}
+        for restored, new_handle in ((False, 82), (True, 93), (True, 82)):
+            with (self.subTest(restored=restored, new_handle=new_handle),
+                  patch.multiple(server, ACTIVE_ACCOUNT=account, STATUS_CACHE=(0, main), SDK_CHILD=None,
+                                 AUTOMATION_PAUSED=Event(), WORKBENCH_EXIT=Event(), MOMENTS_DESKTOP_REQUESTED=Event()),
+                  patch.object(server, "history_profile", return_value="test"),
+                  patch.object(server, "history_source", return_value={"name": "Fixture owner"}),
+                  patch.object(server, "moments_desktop_program", return_value="test.exe"),
+                  patch.object(server, "sdk_response", side_effect=[
+                      hidden, {"restored": restored}, main | {"windows": 1, "windowHandle": new_handle},
+                  ]) as bridge,
+                  patch.object(server, "run_local", return_value=subprocess.CompletedProcess([], 0, "", "")) as native):
+                if restored and new_handle == 82:
+                    server.run_moments_desktop("test", "scan-likes", [], 5)
+                    native.assert_called_once()
+                else:
+                    with self.assertRaises(MomentsDeliveryBlocked):
+                        server.run_moments_desktop("test", "scan-likes", [], 5)
+                    native.assert_not_called()
+                self.assertEqual(bridge.call_args_list[1].args, (("--restore-wechat-window", "44", "82"), 14))
 
     def test_moments_waits_for_an_inflight_operation_to_finish(self):
         clock = 0.0

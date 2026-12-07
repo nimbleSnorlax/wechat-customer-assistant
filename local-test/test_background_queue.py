@@ -294,7 +294,7 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertTrue(server.begin_reply_delivery(request)["allowed"])
 
     def test_while_group_model_is_busy_new_messages_replace_only_their_own_chat(self):
-        self.configure(group=True)
+        self.configure(reply=None, group=True)
         self.scan()
         first, second = self.people[:2]
         self.receive(first, "Original request", seconds=1)
@@ -420,6 +420,134 @@ class BackgroundQueueTests(unittest.TestCase):
         with patch.object(server.time, "monotonic", return_value=retry_at):
             self.assertEqual(self.reply_plan(self.next()), {"plan": None, "retry": True})
             self.assertEqual(self.next()["customerId"], second)
+
+    def test_pending_message_survives_restart_and_uses_new_settings(self):
+        self.configure()
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "Awaiting reply")
+        self.scan()
+        self.inbox = server.BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
+        self.scan()
+        item = self.next()
+        self.assertIsNotNone(self.reply_plan(item)["plan"])
+        server.save_settings("reply", {"fixedText": "Updated reply"})
+        self.revision = server.automation_revision(server.read_settings())
+        self.scan()
+        restored = self.next()
+        self.assertEqual(restored["eventId"], item["eventId"])
+        self.assertEqual(self.reply_plan(restored)["plan"]["text"], "Updated reply")
+        self.ack(restored)
+        self.inbox = server.BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
+        self.scan()
+        self.assertIsNone(self.next())
+
+    def test_followup_image_preserves_verified_waiting_text(self):
+        self.configure()
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "Can I get a quote?")
+        self.scan()
+        event = self.inbox["pending"][chat]["eventId"]
+        self.sessions[0].update(timestamp=self.stamp + 2, msg_type="图片", last_message="[图片]")
+        self.messages[chat].update(latestTimestamp=self.stamp + 2, trailingImages=1)
+        self.scan()
+        current = self.next()
+        self.assertEqual((current["eventId"], current["trailingImages"]), (event, 1))
+        self.assertIsNotNone(self.reply_plan(current)["plan"])
+
+    def test_recent_group_activity_does_not_hide_private_message_after_first_page(self):
+        self.configure()
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "After 200 newer group sessions")
+        self.sessions[:0] = [{"username": f"{index}@chatroom", "is_group": True, "timestamp": self.stamp + 2}
+                            for index in range(200)]
+        with patch.object(server, "wechat_cli", side_effect=lambda _, __, limit, *args, **kwargs: self.sessions[:limit]) as cli:
+            self.scan()
+        self.assertEqual([call.args[2] for call in cli.call_args_list], [200, 400])
+        self.assertEqual(self.next()["customerId"], chat)
+
+    def test_slow_group_judgment_does_not_hold_fixed_reply_dispatch(self):
+        self.configure(group=True)
+        self.scan()
+        first, second = self.people[:2]
+        self.receive(first, "First greeting")
+        self.receive(second, "Second greeting", seconds=2)
+        self.scan()
+        started, release = Event(), Event()
+
+        def classify(*args):
+            started.set()
+            if not release.wait(3):
+                raise AssertionError("Fixture did not release the group classifier")
+            return {"eligible": True}
+
+        with patch.object(server, "BACKGROUND_GROUP_MODEL_LOCK", Lock()) as model_lock:
+            self.classify.side_effect = classify
+            try:
+                self.assertIsNone(self.next())
+                self.assertTrue(started.wait(2))
+                for customer in (second, first):
+                    deadline = self.inbox["pending"][customer]["groupDeadline"]
+                    with patch.object(server.time, "monotonic", return_value=deadline):
+                        action = self.next()
+                        self.assertIsNone(action["groupCustomerId"])
+                        self.assertEqual(action["replyCustomerId"], customer)
+                        self.assertIsNotNone(self.reply_plan(action)["plan"])
+                        self.ack(action)
+            finally:
+                release.set()
+                finished = model_lock.acquire(timeout=2)
+                if finished:
+                    model_lock.release()
+                self.assertTrue(finished)
+
+    def test_interrupted_send_and_group_leave_visible_records_without_automatic_repeat(self):
+        self.configure()
+        self.scan()
+        customer = self.people[0]
+        self.receive(customer, "Please reply")
+        self.scan()
+        item = self.next()
+        receipt = self.reply_plan(item)["plan"]["id"]
+        self.assertTrue(server.begin_reply_delivery({"id": receipt, "revision": self.revision})["allowed"])
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_jobs VALUES ('fixture-group', ?, 'Expected name', 'creating')", (customer,))
+        server.recover_interrupted_operations()
+        self.inbox = server.BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
+        self.scan()
+        self.assertIsNone(self.next())
+        self.assertEqual(server.operation_records("reply", "")["items"][0]["outcome"], "uncertain")
+        group = server.operation_records("group", "")["items"][0]
+        self.assertEqual(group["outcome"], "uncertain")
+        with closing(server.database()) as db:
+            self.assertTrue(server.existing_group_job(db, customer, customer))
+        server.clear_unconfirmed_group(group["id"])
+        self.assertEqual(server.operation_records("group", "")["items"][0]["outcome"], "notCreated")
+        with closing(server.database()) as db:
+            self.assertFalse(server.existing_group_job(db, customer, customer))
+
+    def test_partial_history_merge_keeps_old_cards_and_manual_edits(self):
+        self.configure(reply="model")
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO history_cards (id,owner,topic_key,title,content,triggers) VALUES "
+                       "(1,?,'terms','Terms','Previous terms','[]'),(2,?,'shipping','Shipping','Old shipping','[]')",
+                       (self.owner, self.owner))
+            db.execute("INSERT INTO history_card_drafts VALUES (?,'terms','Terms','New generated terms','[]'),"
+                       "(?,'hours','Hours','New hours','[]')", (self.owner, self.owner))
+        server.edit_history_card(1, {"title": "Terms", "content": "Manual terms", "enabled": False})
+        config = server.read_settings()["reply"]
+        with (patch.multiple(server, HISTORY_LEARNING={}, HISTORY_LEARNING_CANCEL=Event(), HISTORY_LEARNING_LOCK=Lock()),
+              patch.object(server, "notify_history_learning")):
+            server.finish_history_learning(self.owner, config, {"state": "partial"}, "")
+            with closing(server.database()) as db:
+                cards = list(map(tuple, db.execute("SELECT topic_key,content,enabled FROM history_cards ORDER BY topic_key")))
+            self.assertEqual(cards, [("hours", "New hours", 1), ("shipping", "Old shipping", 1),
+                                     ("terms", "Manual terms", 0)])
+            server.restore_history_library()
+            with closing(server.database()) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM history_cards").fetchone()[0], 2)
 
 
 if __name__ == "__main__":

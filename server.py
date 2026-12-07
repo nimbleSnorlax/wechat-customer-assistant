@@ -61,10 +61,13 @@ SDK_CHILD = None
 BACKGROUND_LOCK = threading.Lock()
 BACKGROUND_SCAN_LOCK = threading.Lock()
 BACKGROUND_DISPATCH_LOCK = threading.Lock()
+BACKGROUND_GROUP_MODEL_LOCK = threading.Lock()
 BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
 BACKGROUND_RECOVERY = None
 BACKGROUND_RECONNECT_SECONDS = 5 * 60
 BACKGROUND_MODEL_RETRY_DELAY = 20
+BACKGROUND_GROUP_REPLY_WAIT = 3
+BACKGROUND_GROUP_MODEL_TIMEOUT = 32
 BACKGROUND_CONTACT_RETRY_DELAY = 30
 BACKGROUND_DESKTOP_RETRY_DELAY = 20
 BACKGROUND_FOCUS_RETRY_DELAY = 15
@@ -81,7 +84,7 @@ MOMENTS_LIKE_RUN_LOCK = threading.Lock()
 MOMENTS_RUN_OWNER = secrets.token_hex(16)
 MOMENTS_DESKTOP_REQUESTED = threading.Event()
 MOMENTS_DESKTOP_HANDOFF_SECONDS = 100
-MOMENTS_SCHEDULE_GRACE_MINUTES = 5
+MOMENTS_SCHEDULE_RETRY_SECONDS = 120
 MOMENTS_DESKTOP_SOURCE = ""
 MOMENTS_VIDEO_SOURCE = ""
 KNOWLEDGE_PICKER_SOURCE = ""
@@ -215,6 +218,10 @@ def init_database(directory=None):
                 id TEXT PRIMARY KEY, profile TEXT NOT NULL, chat TEXT NOT NULL, customer_id TEXT NOT NULL,
                 revision TEXT NOT NULL, incoming_hash TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS background_pending (
+                profile TEXT NOT NULL, chat TEXT NOT NULL, stamp INTEGER NOT NULL, event_id TEXT NOT NULL,
+                PRIMARY KEY (profile, chat)
+            );
             CREATE TABLE IF NOT EXISTS history_cards (
                 id INTEGER PRIMARY KEY,
                 owner TEXT NOT NULL,
@@ -223,6 +230,7 @@ def init_database(directory=None):
                 content TEXT NOT NULL,
                 triggers TEXT NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
+                edited INTEGER NOT NULL DEFAULT 0,
                 UNIQUE (owner, topic_key)
             );
             CREATE TABLE IF NOT EXISTS history_card_drafts (
@@ -252,6 +260,9 @@ def init_database(directory=None):
             connection.execute("ALTER TABLE reply_jobs ADD COLUMN revision TEXT")
         if not any(row["name"] == "image_file" for row in connection.execute("PRAGMA table_info(reply_jobs)")):
             connection.execute("ALTER TABLE reply_jobs ADD COLUMN image_file TEXT NOT NULL DEFAULT ''")
+        if not any(row["name"] == "edited" for row in connection.execute("PRAGMA table_info(history_cards)")):
+            connection.execute("ALTER TABLE history_cards ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
+            connection.execute("UPDATE history_cards SET edited=1")
 
 
 def read_settings():
@@ -481,6 +492,43 @@ def save_operation_record(value):
         if json.loads(row["details"]) != details or row["completed_at"] != stamp:
             raise AppError("回执和已有记录不一致。", 409)
         return {"id": row["id"]}, 200
+
+
+def record_unconfirmed(connection, kind, receipt, details):
+    connection.execute(
+        "INSERT OR IGNORE INTO operation_records (kind,receipt_id,details,completed_at) VALUES (?,?,?,?)",
+        (kind, receipt, json.dumps(details | {"outcome": "uncertain"}, ensure_ascii=False),
+         datetime.now(timezone.utc).isoformat(timespec="milliseconds")),
+    )
+
+
+def recover_interrupted_operations(directory=None):
+    with closing(database(directory)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for row in connection.execute("SELECT id,recipient,text FROM reply_jobs WHERE state IN ('sending','uncertain')"):
+            record_unconfirmed(connection, "reply", row["id"], {"recipient": row["recipient"], "reply": row["text"]})
+        for row in connection.execute("SELECT id,group_name FROM group_jobs WHERE state IN ('creating','uncertain')"):
+            record_unconfirmed(connection, "group", row["id"], {"groupName": row["group_name"], "members": []})
+        for table, kind, interrupted, success in (("reply_jobs", "reply", "sending", "sent"),
+                                                  ("group_jobs", "group", "creating", "created")):
+            connection.execute(
+                f"UPDATE {table} SET state=CASE WHEN EXISTS (SELECT 1 FROM operation_records r "
+                f"WHERE r.kind=? AND r.receipt_id={table}.id AND json_extract(r.details,'$.outcome') IS NULL) "
+                "THEN ? ELSE 'uncertain' END WHERE state=?", (kind, success, interrupted))
+
+
+def clear_unconfirmed_group(record_id):
+    with BACKGROUND_LOCK, closing(database()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        record = connection.execute(
+            "SELECT receipt_id FROM operation_records WHERE kind='group' AND id=? AND "
+            "json_extract(details,'$.outcome')='uncertain'", (record_id,)).fetchone()
+        if not record or not connection.execute("DELETE FROM group_jobs WHERE id=? AND state='uncertain'",
+                                                (record["receipt_id"],)).rowcount:
+            raise AppError("该建群记录已处理，请刷新。", 409)
+        connection.execute("UPDATE operation_records SET details=json_set(details,'$.outcome','notCreated'), "
+                           "receipt_id='retired:' || receipt_id || ':' || id WHERE id=?", (record_id,))
+    return {"ok": True}
 
 
 def validate_model_url(value):
@@ -1065,6 +1113,7 @@ def saved_workspace(profile, config):
         finally:
             temporary.unlink(missing_ok=True)
     init_database(directory)
+    recover_interrupted_operations(directory)
     return account_key, directory
 
 
@@ -1146,7 +1195,9 @@ def apply_wechat_probe(detected, now, force):
             STATUS_LAST_CONFIRMED = now
         elif windows == 0 and last_pid and last_pid in detected.get("clientProcessIds", [last_pid]):
             inactive = detected.get("inactiveMainWindows", [])
-            hidden = bool(last_window and {"processId": last_pid, "windowHandle": last_window} in inactive)
+            tray_only = detected.get("trayOnlyProcessIds") == [last_pid] and not inactive
+            hidden = bool(last_window and ({"processId": last_pid, "windowHandle": last_window} in inactive
+                                           or tray_only and ACTIVE_ACCOUNT is not None))
             misses = previous.get("missedChecks", 0) + 1
             if hidden or misses < STATUS_MISSES_BEFORE_DISCONNECT:
                 windows, pid, window = 1, last_pid, last_window
@@ -2112,7 +2163,7 @@ def classify_group_request(model, rule, message):
             "reason 为不超过 80 字的理由。只有具体需求且符合条件时 eligible 才为 true。"
         )},
         {"role": "user", "content": json.dumps({"触发条件": rule, "客户消息": message}, ensure_ascii=False)},
-    ])
+    ], timeout=BACKGROUND_GROUP_MODEL_TIMEOUT)
     try:
         candidate = json.loads(re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", raw, flags=re.I))
         if not isinstance(candidate, dict) or type(candidate.get("eligible")) is not bool:
@@ -2698,6 +2749,19 @@ def run_moments_desktop(owner, mode, parameters, timeout):
             status = sdk_response((), STATUS_PROBE_TIMEOUT)
             pid = status.get("processId")
             window = status.get("windowHandle")
+            tray_only = (status.get("windows") == 0 and expected_pid and confirmed
+                         and status.get("trayOnlyProcessIds") == [expected_pid] and not status.get("inactiveMainWindows"))
+            same_hidden = bool(confirmed and {"processId": expected_pid, "windowHandle": confirmed}
+                               in status.get("inactiveMainWindows", []))
+            background = expected_pid and status.get("inForeground") is False and (
+                same_hidden or pid == expected_pid and (not confirmed or window == confirmed))
+            if (tray_only or background) and account is not None and account is ACTIVE_ACCOUNT:
+                wakeup = sdk_response(("--restore-wechat-window", str(expected_pid), str(confirmed or window or 0)), 14)
+                if isinstance(wakeup, dict) and wakeup.get("restored"):
+                    status = sdk_response((), STATUS_PROBE_TIMEOUT)
+                    pid, window = status.get("processId"), status.get("windowHandle")
+                elif tray_only:
+                    raise MomentsDeliveryBlocked("微信暂时未能从系统托盘恢复。本轮未操作微信。")
             hidden = bool(expected_pid and confirmed and status.get("windows") == 0
                           and {"processId": expected_pid, "windowHandle": confirmed} in status.get("inactiveMainWindows", []))
             if hidden:
@@ -3000,7 +3064,22 @@ def run_moments_task(run_id, settings):
             MOMENTS_RUN_LOCK.release()
 
 
-def start_moments_run(scheduled_day=None):
+def moments_schedule_retry(previous, scheduled_for, now, count_key):
+    if not previous or previous["state"] not in {"blocked", "material_missing"}:
+        return False
+    details = json.loads(previous["details"])
+    if details.get(count_key) != 0:
+        return False
+    earlier = details.get("scheduledFor") or datetime.fromisoformat(previous["started_at"]).astimezone().strftime("%Y-%m-%dT%H:%M")
+    if scheduled_for > earlier:
+        return True
+    completed = previous["completed_at"]
+    return (scheduled_for == earlier and completed is not None and previous["state"] == "blocked"
+            and (now.astimezone() - datetime.fromisoformat(completed).astimezone()).total_seconds()
+            >= MOMENTS_SCHEDULE_RETRY_SECONDS)
+
+
+def start_moments_run(scheduled_day=None, *, now=None):
     account = request_account()
     settings = moments_settings()
     if account is None or account is not ACTIVE_ACCOUNT or WORKBENCH_EXIT.is_set():
@@ -3018,15 +3097,10 @@ def start_moments_run(scheduled_day=None):
             connection.execute("BEGIN IMMEDIATE")
             if scheduled_day:
                 scheduled_for = f"{scheduled_day}T{settings['scheduleTime']}"
-                previous = connection.execute("SELECT id,state,details,started_at FROM moments_runs WHERE scheduled_day=?",
+                previous = connection.execute("SELECT id,state,details,started_at,completed_at FROM moments_runs WHERE scheduled_day=?",
                                               (scheduled_day,)).fetchone()
-                if previous and previous["state"] in {"blocked", "material_missing"}:
-                    details = json.loads(previous["details"])
-                    earlier = details.get("scheduledFor") or datetime.fromisoformat(previous["started_at"]).astimezone().strftime("%Y-%m-%dT%H:%M")
-                    if details.get("published") == 0 and scheduled_for > earlier:
-                        details["scheduledFor"] = earlier
-                        connection.execute("UPDATE moments_runs SET scheduled_day=NULL,details=? WHERE id=?",
-                                           (json.dumps(details, ensure_ascii=False), previous["id"]))
+                if moments_schedule_retry(previous, scheduled_for, now or datetime.now(), "published"):
+                    connection.execute("UPDATE moments_runs SET scheduled_day=NULL WHERE id=?", (previous["id"],))
                 settings = settings | {"scheduledFor": scheduled_for}
             result = connection.execute(
                 "INSERT OR IGNORE INTO moments_runs (trigger, scheduled_day, worker, started_at, state, details) "
@@ -3227,7 +3301,7 @@ def run_moments_like_task(run_id, settings, details):
             MOMENTS_LIKE_RUN_LOCK.release()
 
 
-def start_moments_like_run(scheduled_day=None):
+def start_moments_like_run(scheduled_day=None, *, now=None):
     account = request_account()
     if account is None or account is not ACTIVE_ACCOUNT or WORKBENCH_EXIT.is_set() or not history_profile():
         raise AppError("请先识别当前登录的微信账号。", 409)
@@ -3251,6 +3325,11 @@ def start_moments_like_run(scheduled_day=None):
                        "alreadyLiked": 0, "attempts": budget}
             if scheduled_day:
                 details["scheduledFor"] = f"{day}T{settings['scheduleTime']}"
+                previous = connection.execute(
+                    "SELECT id,state,details,started_at,completed_at FROM moments_runs WHERE scheduled_day=?",
+                    (scheduled_key,)).fetchone()
+                if moments_schedule_retry(previous, details["scheduledFor"], now or datetime.now(), "attempts"):
+                    connection.execute("UPDATE moments_runs SET scheduled_day=NULL WHERE id=?", (previous["id"],))
             result = connection.execute(
                 "INSERT OR IGNORE INTO moments_runs (trigger, scheduled_day, worker, started_at, state, details) "
                 "VALUES (?, ?, ?, ?, 'running', ?)",
@@ -3272,7 +3351,7 @@ def moments_schedule_due(now, schedule):
     if not isinstance(schedule, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", schedule):
         return False
     hour, minute = map(int, schedule.split(":"))
-    return 0 <= now.hour * 60 + now.minute - (hour * 60 + minute) < MOMENTS_SCHEDULE_GRACE_MINUTES
+    return now.hour * 60 + now.minute >= hour * 60 + minute
 
 
 def maybe_schedule_moments(now):
@@ -3288,12 +3367,12 @@ def maybe_schedule_moments(now):
         if (settings["scheduleEnabled"] and settings["visibility"] and settings["groups"]
                 and moments_schedule_due(now, settings["scheduleTime"])):
             try:
-                start_moments_run(day)
+                start_moments_run(day, now=now)
             except AppError:
                 pass
         likes = moments_like_settings()
         if likes["scheduleEnabled"] and moments_schedule_due(now, likes["scheduleTime"]):
-            start_moments_like_run(day)
+            start_moments_like_run(day, now=now)
     finally:
         REQUEST_ACCOUNT.reset(scope)
 
@@ -3493,6 +3572,26 @@ def defer_background_model(item, kind, error):
     return True
 
 
+def background_group_decision(inbox, chat, item, settings):
+    try:
+        eligible = bool(classify_group_request(settings["reply"], settings["group"]["triggerRule"],
+                                               item["message"])["eligible"])
+        failure = None
+    except Exception as error:
+        eligible, failure = False, error
+    finally:
+        BACKGROUND_GROUP_MODEL_LOCK.release()
+    with BACKGROUND_LOCK:
+        if inbox is not BACKGROUND_INBOX or inbox["pending"].get(chat) is not item or "groupEligible" in item:
+            return
+        item.pop("groupDeciding", None)
+        if failure and not item.get("replyCustomerId") and defer_background_model(item, "group", failure):
+            return
+        item["groupEligible"] = eligible
+        if failure:
+            report_automation_status({"kind": "group", "state": "error"})
+
+
 def background_action(inbox, settings):
     pending = inbox["pending"]
     with BACKGROUND_LOCK:
@@ -3507,6 +3606,31 @@ def background_action(inbox, settings):
             with closing(database()) as connection:
                 exists = existing_group_job(connection, group_id, item["formerGroupId"])
             eligible = False
+            if not exists and settings["reply"]["enabled"]:
+                with BACKGROUND_LOCK:
+                    if (inbox is not BACKGROUND_INBOX or pending.get(chat) is not item
+                            or request_account() is not ACTIVE_ACCOUNT):
+                        continue
+                    if AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set() or WORKBENCH_EXIT.is_set():
+                        return None
+                    if "groupEligible" not in item:
+                        now = time.monotonic()
+                        deadline = item.setdefault("groupDeadline", now + BACKGROUND_GROUP_REPLY_WAIT)
+                        if item.get("replyCustomerId") and now >= deadline:
+                            item["groupEligible"] = False
+                        else:
+                            if not item.get("groupDeciding") and BACKGROUND_GROUP_MODEL_LOCK.acquire(blocking=False):
+                                item["groupDeciding"] = True
+                                item["groupDeadline"] = now + BACKGROUND_GROUP_MODEL_TIMEOUT
+                                worker = threading.Thread(target=copy_context().run,
+                                    args=(background_group_decision, inbox, chat, item, settings), daemon=True)
+                                try:
+                                    worker.start()
+                                except RuntimeError:
+                                    item.pop("groupDeciding", None)
+                                    BACKGROUND_GROUP_MODEL_LOCK.release()
+                            continue
+                exists = True
             if not exists:
                 with BACKGROUND_LOCK:
                     if (inbox is not BACKGROUND_INBOX or request_account() is not ACTIVE_ACCOUNT
@@ -3526,7 +3650,7 @@ def background_action(inbox, settings):
                             return None
                     report_automation_status({"kind": "group", "state": "error"})
             with BACKGROUND_LOCK:
-                item["groupEligible"] = eligible
+                item.setdefault("groupEligible", eligible)
         with BACKGROUND_LOCK:
             if inbox is not BACKGROUND_INBOX or pending.get(chat) is not item:
                 if judged:
@@ -3546,6 +3670,7 @@ def background_action(inbox, settings):
                 if not exists:
                     item["dispatched"] = True
                     return item | {"groupCustomerId": None}
+            forget_background_message(history_profile(), chat, item["eventId"])
             del pending[chat]
         # Keep each poll bounded even when many group-only messages arrive together.
         if group_id:
@@ -3572,6 +3697,24 @@ def pending_held_reply(revision, profile, sessions, targets, deferred):
                         "eventId": row["id"], "message": "", "lastTextHash": row["incoming_hash"],
                         "focusAttempted": True, "holdText": REPLY_HOLD_TEXT, "resumeReply": True}
     return None
+
+
+def background_sessions(since):
+    limit = 200
+    while True:
+        rows = wechat_cli("sessions", "--limit", limit, "--format", "json", timeout=12)
+        if not isinstance(rows, list):
+            raise AppError("后台接收暂时无法读取会话。", 503)
+        if (len(rows) < limit or any(isinstance(row, dict) and type(row.get("timestamp")) is int
+                                    and row["timestamp"] < since for row in rows)):
+            return rows
+        limit *= 2
+
+
+def forget_background_message(profile, chat, event=None):
+    with closing(database()) as connection, connection:
+        connection.execute("DELETE FROM background_pending WHERE profile=? AND chat=? AND (? IS NULL OR event_id=?)",
+                           (profile, chat, event, event))
 
 
 def collect_background_messages(inbox):
@@ -3609,10 +3752,13 @@ def collect_background_messages(inbox):
                 raise AppError("本机查询工具的微信账号与通讯录不一致。", 409)
             if group_ready and not owner_alias:
                 raise AppError("无法核对当前微信账号。", 409)
-        sessions = wechat_cli("sessions", "--limit", 200, "--format", "json", timeout=12)
-        if not isinstance(sessions, list):
-            raise AppError("后台接收暂时无法读取会话。", 503)
         now = int(time.time())
+        # Leave recovered events eligible even if their conversation has moved far down the list.
+        with closing(database()) as connection:
+            saved_events = {row["chat"]: (row["stamp"], row["event_id"]) for row in connection.execute(
+                "SELECT chat, stamp, event_id FROM background_pending WHERE profile=?", (profile,))}
+        since = min([now if first else inbox["started"], *(row[0] for row in saved_events.values())])
+        sessions = background_sessions(since)
         if first:
             legacy_revision = automation_revision(settings, catalog, legacy=True)
             with closing(database()) as connection, connection:
@@ -3662,14 +3808,18 @@ def collect_background_messages(inbox):
                 prior = pending.pop(chat, None)
             queued_at = prior["queuedAt"] if prior and not prior.get("dispatched") else stamp
             reconnecting = first or stamp < inbox["started"]
+            saved = saved_events.get(chat)
+            recovering = bool(saved and stamp >= saved[0])
             preview_event = hashlib.sha256(f"background\n{chat}\n{stamp}\n{text_hash}".encode()).hexdigest() if reconnecting else None
             resume_group = bool(reconnecting and group_ready and groups_at_start
                                 and group_plan_receipt(revision, preview_event, chat) in groups_at_start)
-            if ((reconnecting and preview_event not in ready_at_start and not resume_group)
-                    or row.get("msg_type") != "文本" or not 0 < len(text) <= 2800):
+            if ((reconnecting and not recovering and preview_event not in ready_at_start and not resume_group)
+                    or row.get("msg_type") not in ("文本", "图片") or not 0 < len(text) <= 2800):
+                if recovering:
+                    forget_background_message(profile, chat, saved[1])
                 seen[chat] = fingerprint
                 continue
-            check_group = group_ready and (not reconnecting or resume_group) and chat not in adviser_ids
+            check_group = group_ready and (not reconnecting or recovering or resume_group) and chat not in adviser_ids
             if (reply_aliases or check_group or waiting_for_test_contact and not reconnecting) and chat not in known_contacts:
                 if lookups >= 3 or chat in contact_retry:
                     continue
@@ -3705,9 +3855,11 @@ def collect_background_messages(inbox):
                     if adviser and adviser["alias"].casefold() == alias:
                         adviser = None
             customer = person if adviser else None
-            if reconnecting and preview_event not in ready_at_start:
+            if reconnecting and not recovering and preview_event not in ready_at_start:
                 reply_id = None
             if not (reply_id or customer):
+                if recovering:
+                    forget_background_message(profile, chat, saved[1])
                 seen[chat] = fingerprint
                 continue
             if len(candidates) < 6:
@@ -3718,11 +3870,13 @@ def collect_background_messages(inbox):
             for chat, (fingerprint, reply_id, customer, adviser, test_sender, queued_at) in candidates.items():
                 row = verified.get(chat)
                 stamp = fingerprint[0]
-                if not isinstance(row, dict) or row.get("timestamp") != stamp:
+                if not isinstance(row, dict) or row.get("latestTimestamp", row.get("timestamp")) != stamp:
                     continue
-                seen[chat] = fingerprint
                 text = row.get("text")
+                seen[chat] = fingerprint
                 if not isinstance(text, str) or not 0 < len(text) <= 2800:
+                    if chat in saved_events:
+                        forget_background_message(profile, chat, saved_events[chat][1])
                     continue
                 if test_sender and (not waiting_for_test_contact
                         or not bind_test_contact(reply, profile, revision, test_sender)):
@@ -3731,23 +3885,33 @@ def collect_background_messages(inbox):
                     waiting_for_test_contact = False
                 if not (reply_id or customer):
                     continue
+                anchor_stamp = row["timestamp"]
                 text_hash = hashlib.sha256(text.encode()).hexdigest()
-                event = hashlib.sha256(f"background\n{chat}\n{stamp}\n{text_hash}".encode()).hexdigest()
+                event = hashlib.sha256(f"background\n{chat}\n{anchor_stamp}\n{text_hash}".encode()).hexdigest()
                 group_id = customer["id"] if customer else None
-                if first or stamp < inbox["started"]:
+                resuming = group_id and group_plan_receipt(revision, event, group_id) in groups_at_start
+                if (first or anchor_stamp < inbox["started"]) and saved_events.get(chat) != (anchor_stamp, event):
                     if event not in ready_at_start:
                         reply_id = None
-                    if group_id and group_plan_receipt(revision, event, group_id) not in groups_at_start:
+                    if not resuming:
                         group_id = None
                     if not (group_id or reply_id):
+                        if chat in saved_events:
+                            forget_background_message(profile, chat, saved_events[chat][1])
                         continue
-                with BACKGROUND_LOCK:
+                with BACKGROUND_LOCK, closing(database()) as connection, connection:
+                    if inbox is not BACKGROUND_INBOX or request_account() is not ACTIVE_ACCOUNT:
+                        return
+                    connection.execute("INSERT INTO background_pending VALUES (?, ?, ?, ?) "
+                                       "ON CONFLICT(profile,chat) DO UPDATE SET stamp=excluded.stamp,event_id=excluded.event_id",
+                                       (profile, chat, anchor_stamp, event))
                     item = {"customerId": group_id or reply_id, "groupCustomerId": group_id,
                             "groupCustomer": customer if group_id else None, "groupAdviser": adviser if group_id else None,
                             "queuedAt": queued_at, "formerGroupId": f"uia:{owner_alias}:{customer['alias']}" if group_id else None,
                             "replyCustomerId": reply_id, "eventId": event, "message": text,
-                            "lastTextHash": text_hash, "conversation": row.get("context", []) if reply_id else []}
-                    if group_id and (first or stamp < inbox["started"]):
+                            "lastTextHash": text_hash, "trailingImages": row.get("trailingImages", 0),
+                            "conversation": row.get("context", []) if reply_id else []}
+                    if group_id and resuming:
                         item["groupEligible"] = True
                     pending[chat] = item
         with BACKGROUND_LOCK:
@@ -3846,6 +4010,11 @@ def update_background_message(value, request_focus=False, defer=False):
                 BACKGROUND_INBOX.setdefault("desktopRetries", {})[event] = time.monotonic() + BACKGROUND_DESKTOP_RETRY_DELAY
             return {"ok": True}
         if chat is not None:
+            with closing(database()) as connection, connection:
+                connection.execute("DELETE FROM background_pending WHERE profile=? AND chat=? AND event_id=?",
+                                   (history_profile(), chat, event))
+                connection.execute("DELETE FROM reply_jobs WHERE id=? AND state='ready' "
+                                   "AND NOT EXISTS (SELECT 1 FROM reply_holds WHERE id=?)", (event, event))
             del pending[chat]
     return {"ok": True}
 
@@ -3962,8 +4131,10 @@ def finish_group_plan(value):
                 connection.execute("UPDATE operation_records SET details=json_set(details, '$.groupName', ?) "
                                    "WHERE kind='group' AND receipt_id=?", (row["group_name"], receipt))
         else:
-            connection.execute("UPDATE group_jobs SET state=? WHERE id=? AND state IN ('creating', 'reserved')",
-                               (state, receipt))
+            changed = connection.execute("UPDATE group_jobs SET state=? WHERE id=? AND state IN ('creating', 'reserved')",
+                                         (state, receipt))
+            if changed.rowcount and state == "uncertain":
+                record_unconfirmed(connection, "group", receipt, {"groupName": row["group_name"], "members": []})
     return {"ok": True}
 
 
@@ -4039,7 +4210,7 @@ def build_reply_plan(value):
             return {"plan": None}
     with closing(database()) as connection:
         saved = connection.execute("SELECT recipient, text, state, revision FROM reply_jobs WHERE id=?", (event,)).fetchone()
-    if saved:
+    if saved and (saved["state"] != "ready" or saved["revision"] == revision):
         return {"plan": {"id": event, "text": saved["text"]}
                 if saved["state"] == "ready" and saved["recipient"] == target["name"] and saved["revision"] == revision else None}
     lookup_registered = False
@@ -4081,7 +4252,9 @@ def build_reply_plan(value):
                 return {"plan": None}
             cursor = connection.execute(
                 "INSERT INTO reply_jobs (id,recipient,text,state,revision,image_file) "
-                "VALUES (?, ?, ?, 'ready', ?, ?) ON CONFLICT(id) DO NOTHING",
+                "VALUES (?, ?, ?, 'ready', ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                "recipient=excluded.recipient,text=excluded.text,revision=excluded.revision,image_file=excluded.image_file "
+                "WHERE reply_jobs.state='ready' AND reply_jobs.revision IS NOT excluded.revision",
                 (event, target["name"], answer, revision, image_file),
             )
             return {"plan": {"id": event, "text": answer} if cursor.rowcount else None}
@@ -4147,6 +4320,8 @@ def finish_reply_plan(value):
             connection.execute("DELETE FROM reply_jobs WHERE id=? AND state='ready'", (identifier,))
         else:
             connection.execute("UPDATE reply_jobs SET state=? WHERE id=? AND state='sending'", (state, identifier))
+            if state == "uncertain":
+                record_unconfirmed(connection, "reply", identifier, {"recipient": row["recipient"], "reply": row["text"]})
     return {"ok": True}
 
 
@@ -4198,6 +4373,9 @@ def monitor_group_worker(stop, port):
                     continue
                 if child is not None:
                     failed = child.returncode != 0 and child_token == GROUP_WORKER_TOKEN
+                    account = ACTIVE_ACCOUNT
+                    if account is not None and child_token == GROUP_WORKER_TOKEN:
+                        recover_interrupted_operations(account["directory"])
                     forget_local_process(child)
                     if SDK_CHILD is child:
                         SDK_CHILD = None
@@ -4320,7 +4498,7 @@ def save_history_tone(tone=None, base_tone=None, mimic_tone=None):
 def replace_history_library(connection, owner, tone, cards):
     settings = stored_reply(connection)
     current = [dict(row) for row in connection.execute(
-        "SELECT topic_key, title, content, triggers, enabled FROM history_cards WHERE owner=? ORDER BY id", (owner,)
+        "SELECT topic_key, title, content, triggers, enabled, edited FROM history_cards WHERE owner=? ORDER BY id", (owner,)
     )]
     previous = {"tone": settings.get("historyProfile", ""), "cards": current}
     connection.execute(
@@ -4334,8 +4512,9 @@ def replace_history_library(connection, owner, tone, cards):
     ).fetchone()[0]
     connection.execute("DELETE FROM history_cards WHERE owner=?", (owner,))
     connection.executemany(
-        "INSERT INTO history_cards (id, owner, topic_key, title, content, triggers, enabled) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ((highest + offset, owner, card["topic_key"], card["title"], card["content"], card["triggers"], card["enabled"])
+        "INSERT INTO history_cards (id,owner,topic_key,title,content,triggers,enabled,edited) VALUES (?,?,?,?,?,?,?,?)",
+        ((highest + offset, owner, card["topic_key"], card["title"], card["content"], card["triggers"],
+          card["enabled"], card.get("edited", 1))
          for offset, card in enumerate(cards, 1)),
     )
     connection.execute("INSERT INTO settings VALUES ('history_card_id_floor', ?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
@@ -4413,8 +4592,9 @@ def edit_history_card(card_id, value):
         raise AppError("卡片启用状态无效。")
     with closing(database()) as connection, connection:
         if not connection.execute(
-            "UPDATE history_cards SET title=?, content=?, enabled=? WHERE id=? AND owner=?",
-            (*fields, enabled, card_id, history_profile()),
+            "UPDATE history_cards SET edited=CASE WHEN title IS NOT ? OR content IS NOT ? THEN 1 ELSE edited END, "
+            "title=?, content=?, enabled=? WHERE id=? AND owner=?",
+            (*fields, *fields, enabled, card_id, history_profile()),
         ).rowcount:
             raise AppError("找不到当前微信账号的这张卡片。", 404)
     return dict(zip(("title", "content", "enabled"), (*fields, enabled)))
@@ -4537,9 +4717,9 @@ def finish_history_learning(owner, config, state, tone):
             state["state"] = "cancelled"
         if state["state"] in {"done", "partial"}:
             # Publish the tone and generated cards together after all model batches complete.
-            cards = connection.execute(
+            drafts = connection.execute(
                 "SELECT draft.topic_key, draft.title, draft.content, draft.triggers, "
-                "COALESCE(live.enabled,1) AS enabled "
+                "COALESCE(live.enabled,1) AS enabled, 0 AS edited "
                 "FROM history_card_drafts draft LEFT JOIN history_cards live "
                 "ON live.owner=draft.owner AND live.topic_key=draft.topic_key "
                 "WHERE draft.owner=? ORDER BY draft.rowid", (owner,),
@@ -4549,7 +4729,11 @@ def finish_history_learning(owner, config, state, tone):
                 state.update(state="error", error="微信数据来源或 AI 配置已变更，请重新开始。")
             else:
                 backup_tone = reply.get("historyProfile", "")
-                replace_history_library(connection, owner, tone or backup_tone, cards)
+                cards = {row["topic_key"]: dict(row) for row in drafts}
+                for row in connection.execute("SELECT * FROM history_cards WHERE owner=? ORDER BY id", (owner,)):
+                    if row["edited"] or (state["state"] == "partial" and row["topic_key"] not in cards):
+                        cards[row["topic_key"]] = dict(row)
+                replace_history_library(connection, owner, tone or backup_tone, list(cards.values()))
                 state.update(cards=len(cards), toneSaved=bool(tone))
         connection.execute("DELETE FROM history_card_drafts WHERE owner=?", (owner,))
         state["finishedAt"] = datetime.now(timezone.utc).isoformat()
@@ -4776,10 +4960,18 @@ def analyze_style(value, *, config=None, key=None):
 
 
 def update_status():
+    result = release_update.read_json(release_update.update_dir(APP_HOME) / "result.json")
+    if result.get("state") == "installed":
+        bundled = APP_HOME / ".run" / "sdk"
+        ready = SDK.is_file() and DOTNET.is_file()
+        if MANAGED_UPDATE and ROOT != APP_HOME and SDK.resolve() == (bundled / "WeChatBridge.dll").resolve():
+            ready = ready and release_update.bridge_ready(bundled)
+        if not ready:
+            result = result | {"state": "component_pending"}
     return {
         "current": APP_VERSION,
         "canInstall": MANAGED_UPDATE,
-        "result": release_update.read_json(release_update.update_dir(APP_HOME) / "result.json"),
+        "result": result,
     }
 
 
@@ -5037,6 +5229,9 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/history-learning":
             self.payload()
             return self.reply(start_history_learning(), 202)
+        if method == "POST" and re.fullmatch(r"/api/operation-records/[1-9]\d{0,17}/confirm-no-group", path):
+            self.payload()
+            return self.reply(clear_unconfirmed_group(int(path.split("/")[3])))
         if method == "POST" and path == "/api/history-learning/cancel":
             self.payload()
             with HISTORY_LEARNING_LOCK:

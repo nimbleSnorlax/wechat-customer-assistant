@@ -36,6 +36,7 @@ HISTORY_PAGE_ROWS = 1000
 MIN_REPLY_CONTEXT = 5
 REPLY_CONTEXT_LIMIT = 50
 DEFAULT_REPLY_CONTEXT = 20
+MAX_TRAILING_REPLY_IMAGES = 8
 WECHAT_ALIAS = re.compile(r"[A-Za-z0-9_-]{1,60}")
 READER_WINDOWS_MODULES = ""
 CONTACT_LABEL_FIELD = 30
@@ -672,7 +673,7 @@ def latest_incoming_text(config_path, chats, expected_owner, context_chats=(), c
         context = resolve_chat_context(chat, app.msg_db_keys, app.cache, app.decrypted_dir)
         if not context or context["username"] != chat or context["is_group"] or not context["db_path"]:
             continue
-        latest = None
+        recent = {}
         turns = set()
         with_context = chat in context_chats
         try:
@@ -682,35 +683,45 @@ def latest_incoming_text(config_path, chats, expected_owner, context_chats=(), c
                     raise ValueError("Invalid message table.")
                 snapshot = Path(table["db_path"]).resolve().as_uri() + "?mode=ro"
                 with closing(sqlite3.connect(snapshot, uri=True, timeout=3)) as connection:
-                    row = connection.execute(
+                    rows = connection.execute(
                         f"SELECT create_time, local_id, local_type, real_sender_id, "
                         f"message_content, WCDB_CT_message_content FROM [{name}] "
-                        "ORDER BY create_time DESC, local_id DESC LIMIT 1"
-                    ).fetchone()
-                    if row is None:
-                        continue
-                    most_recent = latest is None or row[:2] >= latest[0]
-                    if not most_recent and not with_context:
+                        "ORDER BY create_time DESC, local_id DESC LIMIT ?", (MAX_TRAILING_REPLY_IMAGES + 1,)
+                    ).fetchall()
+                    if not rows:
                         continue
                     senders = _load_name2id_maps(connection)
-                    if most_recent:
-                        text = readable_text(row[4], row[5]) if row[2] == 1 and senders.get(row[3]) == chat else ""
-                        if latest and row[:2] == latest[0] and text != latest[1]:
-                            text = ""
-                        latest = (row[:2], text)
+                    for row in rows:
+                        is_customer = senders.get(row[3]) == chat
+                        message = (row[2] if is_customer else 0,
+                                   readable_text(row[4], row[5]) if is_customer and row[2] == 1 else "")
+                        if row[:2] in recent and recent[row[:2]] != message:
+                            message = (0, "")
+                        recent[row[:2]] = message
                     if with_context:
                         turns.update(recent_reply_turns(connection, name, senders, owner, chat, context_limit))
         except (OSError, sqlite3.Error, ValueError):
             continue
-        if latest:
-            result[chat] = {"timestamp": latest[0][0], "text": latest[1]}
-            if with_context and latest[1]:
-                current_text = mask_history_text(latest[1])[:500]
-                earlier = sorted(turn for turn in turns if turn[:2] < latest[0]
-                                 and (turn[0], turn[2], turn[3]) != (latest[0][0], "customer", current_text))
+        if recent:
+            ordered = sorted(recent, reverse=True)
+            latest_stamp = ordered[0][0]
+            anchor = ordered[0]
+            trailing = 0
+            for position in ordered[:MAX_TRAILING_REPLY_IMAGES + 1]:
+                anchor = position
+                if recent[position][0] != 3:
+                    break
+                trailing += 1
+            text = recent[anchor][1]
+            result[chat] = {"timestamp": anchor[0], "text": text, "latestTimestamp": latest_stamp,
+                            "trailingImages": trailing}
+            if with_context and text:
+                current_text = mask_history_text(text)[:500]
+                earlier = sorted(turn for turn in turns if turn[:2] < anchor
+                                 and (turn[0], turn[2], turn[3]) != (anchor[0], "customer", current_text))
                 result[chat]["context"] = [
-                    {"role": role, "text": text, "daysBefore": (latest[0][0] - stamp) // 86400}
-                    for stamp, _, role, text in earlier[-context_limit:]
+                    {"role": role, "text": earlier_text, "daysBefore": (anchor[0] - stamp) // 86400}
+                    for stamp, _, role, earlier_text in earlier[-context_limit:]
                 ]
     return {"messages": result}
 

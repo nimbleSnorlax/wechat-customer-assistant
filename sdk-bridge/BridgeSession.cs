@@ -36,7 +36,22 @@ internal sealed class BridgeSession : IDisposable
         try
         {
             var factory = services.GetRequiredService<WeChatClientFactory>();
-            return new BridgeSession(services, factory.ConnectMainWindow(selected, expectedAlias));
+            if (expectedAlias is not null)
+                WeChatWindows.TryExpandCompactWindow(selected, requireCompactChat: true);
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    return new BridgeSession(services, factory.ConnectMainWindow(selected, expectedAlias));
+                }
+                catch (WeChatClientFactory.AccountVerificationException error)
+                    when (attempt < 2 && error.Reason == "sidebar-avatar-unavailable")
+                {
+                    if (!WeChatWindows.TryExpandCompactWindow(selected, fillWorkArea: attempt != 0)
+                        && (attempt != 0 || !WeChatWindows.TryExpandCompactWindow(selected, fillWorkArea: true)))
+                        throw;
+                }
+            }
         }
         catch
         {
@@ -69,6 +84,8 @@ internal sealed class BridgeSession : IDisposable
         var pid = window.Properties.ProcessId.Value;
         if (!WeChatWindows.IsForeground(pid)) throw new OperationCanceledException("WeChat is not in the foreground.");
 
+        if (WeChatWindows.TryExpandCompactWindow(pid) && await WaitForList()) return;
+
         // In the compact layout the chat tab can already be selected while the list is hidden.
         var back = window.FindFirstDescendant(condition => condition.ByControlType(ControlType.Button)
             .And(condition.ByClassName("mmui::ChatBackwardView")).And(condition.ByAutomationId("button")));
@@ -83,12 +100,14 @@ internal sealed class BridgeSession : IDisposable
         var chats = navigation?.FindFirstChild(condition => condition.ByControlType(ControlType.Button).And(
             condition.ByName("微信").Or(condition.ByName("聊天")).Or(condition.ByName("Chats"))
                 .Or(condition.ByName("WeChat")).Or(condition.ByName("Weixin"))));
-        if (!Usable(chats))
-            throw new InvalidOperationException("The conversation tab is unavailable.");
-        SupperMouseKey.CheckDesktopInput();
-        chats!.Click();
-        if (!await WaitForList())
-            throw new InvalidOperationException("WeChat did not return to its conversation list.");
+        if (Usable(chats))
+        {
+            SupperMouseKey.CheckDesktopInput();
+            chats!.Click();
+            if (await WaitForList()) return;
+        }
+        if (WeChatWindows.TryExpandCompactWindow(pid, fillWorkArea: true) && await WaitForList()) return;
+        throw new InvalidOperationException("WeChat did not expose its conversation list.");
 
         static bool Usable(AutomationElement? button) =>
             button?.IsEnabled == true && !button.Properties.IsOffscreen.ValueOrDefault;

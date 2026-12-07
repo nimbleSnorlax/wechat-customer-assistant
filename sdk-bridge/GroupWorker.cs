@@ -33,7 +33,7 @@ internal static class GroupWorker
         long? WeChatWindowHandle, bool GroupMayFinish, bool ReplyMayFinish);
     private sealed record Candidate(string CustomerId, string EventId, string Message, string LastTextHash,
         string? GroupCustomerId = null, string? ReplyCustomerId = null,
-        string? HoldText = null, bool ResumeReply = false);
+        string? HoldText = null, bool ResumeReply = false, int TrailingImages = 0);
     private sealed record FocusDecision(bool Allowed);
     private sealed record DeliveryDecision(bool Allowed, string? ImagePath);
     private sealed record ReplyRecovery(string ContactId, string TextSha256, long ExpiresAt);
@@ -578,8 +578,9 @@ internal static class GroupWorker
         if (plan is null) return true;
         if (config.BackgroundReceive && !await StillCurrent(api, config.Revision, stopping))
             return false;
-        if (wechatProcess is int processId && !WeChatWindows.IsForeground(processId)
-            && !WeChatWindows.TryFocusLoggedIn(processId, config.WeChatWindowHandle, waitForIdle: true))
+        if (wechatProcess is int processId && !WeChatWindows.IsMainForeground(processId, config.WeChatWindowHandle)
+            && (!WeChatWindows.TryFocusLoggedIn(processId, config.WeChatWindowHandle, waitForIdle: true)
+                || !WeChatWindows.IsMainForeground(processId, config.WeChatWindowHandle)))
         {
             await Post(api, "state", new { kind = "reply", state = "reply_pending" });
             return false;
@@ -613,8 +614,11 @@ internal static class GroupWorker
             if (!matchesIncoming)
             {
                 TraceWorker($"Reply skipped (same incoming={matchesIncoming}, stopping={stopping.IsCancellationRequested}).");
-                if (config.BackgroundReceive && !WeChatWindows.IsForeground(wechatProcess))
+                if (config.BackgroundReceive)
+                {
+                    await DeferBackgroundMessage(api, config, incoming, "reply", "contact_retrying");
                     return false;
+                }
                 await Acknowledge("cancelled");
                 return true;
             }
@@ -753,21 +757,31 @@ internal static class GroupWorker
 
     private static async Task<bool> IsLatestIncoming(WeChatClient client, Contact target, Candidate incoming)
     {
-        var latest = (await ReadLatest(client, target.Name, 1)).LastOrDefault();
-        return latest is { MessageType: MessageType.文字 } && latest.Who == target.Name &&
-            TextHash(latest.Message) == incoming.LastTextHash;
+        if (incoming.TrailingImages is < 0 or > 8) return false;
+        var count = incoming.TrailingImages + 1;
+        var recent = await ReadLatest(client, target.Name, count);
+        return recent.Count >= count && MatchesIncoming(recent[^count], target, incoming)
+            && recent.TakeLast(incoming.TrailingImages).All(message =>
+                message.MessageType == MessageType.图片 && message.Who == target.Name);
     }
+
+    private static bool MatchesIncoming(SimpleMessageBubble message, Contact target, Candidate incoming) =>
+        message.MessageType == MessageType.文字 && message.Who == target.Name
+        && TextHash(message.Message) == incoming.LastTextHash;
 
     private static async Task<bool> IsReplyAnchor(WeChatClient client, Contact target, Candidate incoming)
     {
         if (incoming.HoldText is not { Length: > 0 } waiting)
             return await IsLatestIncoming(client, target, incoming);
-        var recent = await ReadLatest(client, target.Name, 2);
-        return recent.Count >= 2
+        if (incoming.TrailingImages is < 0 or > 8) return false;
+        var count = incoming.TrailingImages + 2;
+        var recent = await ReadLatest(client, target.Name, count);
+        return recent.Count >= count
             && recent[^1] is { MessageType: MessageType.文字, Who: "我" }
             && recent[^1].Message.Trim() == waiting
-            && recent[^2] is { MessageType: MessageType.文字 }
-            && recent[^2].Who == target.Name && TextHash(recent[^2].Message) == incoming.LastTextHash;
+            && MatchesIncoming(recent[^count], target, incoming)
+            && recent.TakeLast(count - 1).SkipLast(1).All(message =>
+                message.MessageType == MessageType.图片 && message.Who == target.Name);
     }
 
     private static async Task<bool> HandleCandidate(HttpClient api, WeChatClient client, Config config, Candidate incoming, CancellationToken stopping)
@@ -778,7 +792,8 @@ internal static class GroupWorker
         if (config.BackgroundReceive)
         {
             await VerifyContact(client, target);
-            if (!await IsLatestIncoming(client, target, incoming)) return true;
+            if (!await IsLatestIncoming(client, target, incoming))
+                throw new InvalidOperationException("The incoming message changed before group creation.");
         }
         using var response = await SendJson(api, "plan", new
         {
