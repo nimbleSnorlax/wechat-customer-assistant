@@ -100,7 +100,8 @@ APP_DIAGNOSTIC_EVENTS = frozenset({"scan-started", "queued-reply", "queued-group
     "group-id-unavailable", "group-id-ambiguous", "group-id-preexisting",
     "group-id-detail-invalid-record", "group-id-detail-owner-identity", "group-id-detail-customer-identity",
     "group-id-detail-adviser-identity", "group-id-detail-duplicate-identities", "group-id-detail-too-many-groups",
-    "group-id-detail-name-not-cached", "group-id-detail-members-not-matched", "group-id-detail-reader-failed",
+    "group-id-detail-name-not-cached", "group-id-detail-default-title-unverified",
+    "group-id-detail-members-not-matched", "group-id-detail-reader-failed",
     "group-id-detail-reader-timeout", "group-id-detail-reader-invalid-result", "group-id-detail-reader-os-error",
     "reader-error", "source-verified", "source-changed", "source-unavailable", "queue-changed",
     "no-pending", "defer-reply", "defer-group", "defer-account", "queue-acknowledged",
@@ -4569,7 +4570,8 @@ def group_rename_recovery_candidate(revision, *, claimed_id=None):
             continue
         identity = read_group_identity({"mode": "group-id-check", "owner": owner,
                                         "groupId": row["group_candidate"], "customer": customer["id"],
-                                        "adviser": adviser["id"], "inviteCheck": True})
+                                        "adviser": adviser["id"], "inviteCheck": True,
+                                        "recordedName": row["actual_group_name"]})
         current_name = identity.get("groupName")
         if (identity.get("status") != "present" or identity.get("membersVerified") is not True
                 or identity.get("groupNameUnique") is not True

@@ -10,7 +10,9 @@ def load_matcher(name="matching_private_groups"):
     function = next(node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)
                     and node.name == name)
     namespace = {"re": re}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), "style_history.py", "exec"), namespace)
+    helpers = [node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)
+               and node.name == "unnamed_group_title_is_unique"]
+    exec(compile(ast.Module(body=helpers + [function], type_ignores=[]), "style_history.py", "exec"), namespace)
     return namespace[function.name]
 
 
@@ -112,6 +114,61 @@ class ExistingGroupTests(unittest.TestCase):
         result = self.identity(self.db, "owner", "customer", "adviser", "abcdef" + "0" * 26,
                                "Project", "completed", [])
         self.assertEqual(result["status"], "ambiguous")
+
+    def test_unnamed_created_group_requires_snapshot_and_unique_default_title(self):
+        self.add_group(10, [1, 2, 3])
+        self.db.execute("UPDATE contact SET nick_name='' WHERE id=10")
+        receipt = "abcdef" + "0" * 26
+        title = "Adviser、Customer"
+        result = self.identity(self.db, "owner", "customer", "adviser", receipt, title, "completed", [])
+        self.assertEqual(result, {"status": "candidate", "groupId": "10@chatroom"})
+        check = self.exists(self.db, "10@chatroom", "owner", "customer", "adviser", True, title)
+        self.assertTrue(check["membersVerified"])
+        self.assertTrue(check["groupNameUnique"])
+        self.assertEqual(check["groupName"], title)
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt, title,
+                                       "completed", ["10@chatroom"])["status"], "unavailable")
+        self.assertFalse(self.exists(self.db, "10@chatroom", "owner", "customer", "adviser", True,
+                                     "Unrelated title")["groupNameUnique"])
+
+    def test_unnamed_group_recovery_fails_closed_for_ambiguity(self):
+        self.add_group(10, [1, 2, 3])
+        self.db.execute("UPDATE contact SET nick_name='' WHERE id=10")
+        receipt = "abcdef" + "0" * 26
+        title = "Adviser、Customer"
+        self.add_group(11, [1, 2, 3])
+        self.db.execute("UPDATE contact SET nick_name='' WHERE id=11")
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt, title,
+                                       "completed", [])['status'], 'ambiguous')
+        # Even an older unnamed group would make a search by the default title unsafe.
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt, title,
+                                       "completed", ["11@chatroom"])['status'], 'unavailable')
+        self.assertFalse(self.exists(self.db, "10@chatroom", "owner", "customer", "adviser", True,
+                                     title)['groupNameUnique'])
+        self.db.execute("DELETE FROM chatroom_member WHERE room_id=11")
+        self.db.execute("UPDATE contact SET nick_name='Customer' WHERE id=4")
+        # A same-named contact outside the candidate group is not by itself a
+        # competing group, but one using that name must make recovery stop.
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt, title,
+                                       "completed", [])['status'], 'candidate')
+        self.db.executemany("INSERT INTO chatroom_member VALUES (?,?)", [(11, 1), (11, 3), (11, 4)])
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt, title,
+                                       "completed", [])['status'], 'unavailable')
+        self.assertFalse(self.exists(self.db, "10@chatroom", "owner", "customer", "adviser", True,
+                                     title)['groupNameUnique'])
+
+    def test_unnamed_group_recovery_rejects_extra_members_and_explicit_title_collision(self):
+        receipt = "abcdef" + "0" * 26
+        title = "Adviser、Customer"
+        self.add_group(10, [1, 2, 3, 4])
+        self.db.execute("UPDATE contact SET nick_name='' WHERE id=10")
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt, title,
+                                       "completed", [])['status'], 'unavailable')
+        self.db.execute("DELETE FROM chatroom_member WHERE room_id=10 AND member_id=4")
+        self.add_group(11, [1, 2, 4])
+        self.db.execute("UPDATE contact SET nick_name=? WHERE id=11", (title,))
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt, title,
+                                       "completed", [])['status'], 'unavailable')
 
     def test_old_group_with_same_name_does_not_hide_the_new_candidate(self):
         self.add_group(10, [1, 2, 3])

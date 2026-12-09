@@ -757,6 +757,40 @@ def read_matching_private_groups(config_path, selection):
         return matching_private_groups(connection, source["profile"], selection["customer"], selection["adviser"])
 
 
+def unnamed_group_title_is_unique(connection, group_id, identities, title):
+    """Corroborate a default title; never equate matching members with creation."""
+    if len(identities) != 3 or not isinstance(title, str) or not title.strip():
+        return False
+    names = []
+    for identity in identities[1:]:
+        row = connection.execute("SELECT remark,nick_name FROM contact WHERE id=? AND delete_flag=0", (identity,)).fetchone()
+        options = {value.strip() for value in row or () if isinstance(value, str) and value.strip()}
+        names.append(options)
+    pairs = [(customer, adviser) for customer in names[0] for adviser in names[1]
+             if customer != adviser and title in (customer + '、' + adviser, adviser + '、' + customer)]
+    if len(pairs) != 1:
+        return False
+    # The WeChat search by title must not identify multiple groups, including
+    # another unnamed group with the same visible member names. A duplicate
+    # contact name alone is not a collision when no such group exists.
+    explicitly_named = connection.execute("SELECT count(*) FROM contact WHERE delete_flag=0 "
+        "AND username LIKE '%@chatroom' AND (remark=? OR nick_name=?)", (title, title)).fetchone()[0]
+    customer_name, adviser_name = pairs[0]
+    unnamed = connection.execute(
+        "SELECT g.username,COUNT(DISTINCT m.member_id) FROM contact g JOIN chat_room r ON r.username=g.username "
+        "JOIN chatroom_member m ON m.room_id=g.id JOIN contact member ON member.id=m.member_id "
+        "WHERE g.delete_flag=0 AND g.username LIKE '%@chatroom' "
+        "AND COALESCE(g.remark,'')='' AND COALESCE(g.nick_name,'')='' GROUP BY g.id "
+        "HAVING COUNT(DISTINCT m.member_id)>=3 "
+        "AND COUNT(DISTINCT CASE WHEN m.member_id=? THEN m.member_id END)=1 "
+        "AND COUNT(DISTINCT CASE WHEN member.delete_flag=0 AND (member.remark=? OR member.nick_name=?) "
+        "THEN m.member_id END)>=1 "
+        "AND COUNT(DISTINCT CASE WHEN member.delete_flag=0 AND (member.remark=? OR member.nick_name=?) "
+        "THEN m.member_id END)>=1 LIMIT 2",
+        (identities[0], customer_name, customer_name, adviser_name, adviser_name)).fetchall()
+    return explicitly_named == 0 and len(unnamed) == 1 and unnamed[0] == (group_id, 3)
+
+
 def recorded_group_identity(connection, owner, customer, adviser, receipt, group_name, state, baseline,
                             requested_name=None):
     """Find a possible new group for a completed creation; cached data is not proof."""
@@ -794,6 +828,18 @@ def recorded_group_identity(connection, owner, customer, adviser, receipt, group
     if not fresh:
         if candidates:
             return {"status": "preexisting"}
+        unnamed = connection.execute("SELECT g.username FROM contact g JOIN chat_room r ON r.username=g.username "
+            "JOIN chatroom_member m ON m.room_id=g.id WHERE g.delete_flag=0 AND g.username LIKE '%@chatroom' "
+            "AND COALESCE(g.remark,'')='' AND COALESCE(g.nick_name,'')='' GROUP BY g.id "
+            "HAVING COUNT(DISTINCT m.member_id)=3 AND "
+            "COUNT(DISTINCT CASE WHEN m.member_id IN (?,?,?) THEN m.member_id END)=3 LIMIT 20001", identities).fetchall()
+        new_unnamed = [row[0] for row in unnamed if row[0] not in baseline]
+        if len(new_unnamed) > 1:
+            return {"status": "ambiguous"}
+        if len(new_unnamed) == 1:
+            if unnamed_group_title_is_unique(connection, new_unnamed[0], identities, group_name):
+                return {"status": "candidate", "groupId": new_unnamed[0]}
+            return {"status": "unavailable", "reason": "default-title-unverified"}
         named = connection.execute(
             "SELECT 1 FROM contact WHERE delete_flag=0 AND username LIKE '%@chatroom' "
             "AND (remark IN (?,?) OR nick_name IN (?,?)) LIMIT 1",
@@ -803,7 +849,8 @@ def recorded_group_identity(connection, owner, customer, adviser, receipt, group
     return {"status": "candidate", "groupId": fresh[0]}
 
 
-def recorded_group_exists(connection, group_id, owner=None, customer=None, adviser=None, invite_check=False):
+def recorded_group_exists(connection, group_id, owner=None, customer=None, adviser=None, invite_check=False,
+                          recorded_name=None):
     """Check the saved ID without opening a conversation or inferring by name."""
     if not isinstance(group_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", group_id):
         return {"status": "unavailable"}
@@ -846,6 +893,9 @@ def recorded_group_exists(connection, group_id, owner=None, customer=None, advis
         group_count = connection.execute(
             "SELECT count(*) FROM contact WHERE delete_flag=0 AND username LIKE '%@chatroom' "
             "AND CASE WHEN COALESCE(remark,'')!='' THEN remark ELSE nick_name END=?", (name,)).fetchone()[0]
+        if not name and recorded_name and all(members.values()) and unnamed_group_title_is_unique(
+                connection, group_id, identities, recorded_name):
+            name, group_count = recorded_name, 1
         alias_count = connection.execute(
             "SELECT count(*) FROM contact WHERE delete_flag=0 AND alias=? COLLATE NOCASE", (customer_alias,)).fetchone()[0]
         result.update(groupName=name, groupNameUnique=bool(name and group_count == 1), customerName=customer_name, customerAlias=customer_alias,
@@ -867,7 +917,7 @@ def read_group_identity_data(config_path, selection):
         if selection["mode"] == "group-id-check":
             return recorded_group_exists(connection, selection.get("groupId"), selection.get("owner"),
                                          selection.get("customer"), selection.get("adviser"),
-                                         selection.get("inviteCheck") is True) if (
+                                         selection.get("inviteCheck") is True, selection.get("recordedName")) if (
                 selection.get("customer") or selection.get("adviser")) else recorded_group_exists(connection, selection.get("groupId"))
         path = app.cache.get("session/session.db")
         if not path:

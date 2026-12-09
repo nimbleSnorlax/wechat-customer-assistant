@@ -590,6 +590,7 @@ class BackgroundQueueTests(unittest.TestCase):
         result = server.group_rename_recovery_candidate(self.revision)
         self.assertEqual((result["id"], result["groupId"], result["currentName"], result["requestedName"]),
                          ("receipt", "100@chatroom", "Old group name", "New group name"))
+        self.assertEqual(server.read_group_identity.call_args.args[0]["recordedName"], "Old group name")
         for invalid in (valid | {"membersVerified": False}, valid | {"groupNameUnique": False},
                         valid | {"groupName": "Unrelated group"}, valid | {"status": "unavailable"}):
             server.read_group_identity.return_value = invalid
