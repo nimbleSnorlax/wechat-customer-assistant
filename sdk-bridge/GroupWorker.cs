@@ -14,6 +14,7 @@ using TextBox = FlaUI.Core.AutomationElements.TextBox;
 using WeAutoCommon.Enums;
 using WeAutoCommon.Models;
 using WeChatAuto.Components;
+using WeChatAuto.Extentions;
 using WeChatAuto.Exceptions;
 using WeChatAuto.Models;
 using WeChatAuto.Options;
@@ -45,6 +46,10 @@ internal static class GroupWorker
     private sealed record Plan(string Id, string GroupName, string Welcome, string AdviserId,
         string? Mode = null, string? GroupId = null);
     private sealed record Decision(Plan? Plan);
+    private sealed record RenameRecoveryPlan(string Id, string GroupId, string CurrentName, string RequestedName,
+        Contact Customer, Contact Adviser, string Revision);
+    private sealed record RenameRecoveryDecision(RenameRecoveryPlan? Plan);
+    private sealed record ResultStatus(bool Ok);
     private sealed record InviteResult(bool Confirmed);
     internal sealed record GroupProgress(string State, string[]? Members = null, string? GroupName = null);
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
@@ -225,6 +230,7 @@ internal static class GroupWorker
     {
         Config? config = null;
         var stage = "read-config";
+        var nextRenameCheck = DateTime.MinValue;
         void ReportStage(string value)
         {
             stage = value;
@@ -242,8 +248,16 @@ internal static class GroupWorker
                 config = current;
                 if (current.ConnectionChecking)
                     await SetStates(api, config, "wechat_checking");
-                else if (await ProcessBackgroundMessage(api, current, stopping, ReportStage))
-                    continue;
+                else
+                {
+                    if (await ProcessBackgroundMessage(api, current, stopping, ReportStage)) continue;
+                    if (current.GroupReady && DateTime.UtcNow >= nextRenameCheck && WeChatWindows.IsDesktopIdle()
+                        && current.WeChatProcessId is int pid)
+                    {
+                        nextRenameCheck = DateTime.UtcNow.AddMinutes(1);
+                        await ProcessRenameRecovery(api, current, pid, stopping);
+                    }
+                }
             }
             catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.Forbidden)
             {
@@ -261,6 +275,67 @@ internal static class GroupWorker
         }
         if (config is not null) await SetStates(api, config, "stopped");
         return 0;
+    }
+
+    private static async Task ProcessRenameRecovery(HttpClient api, Config config, int pid, CancellationToken stopping)
+    {
+        RenameRecoveryPlan? plan = null;
+        var completed = false;
+        try
+        {
+            if (WeChatWindows.LoggedInProcess() != pid || !WeChatWindows.IsDesktopIdle()) return;
+            using (var response = await SendJson(api, "rename-claim", new { config.Revision }, stopping))
+            {
+                response.EnsureSuccessStatusCode();
+                plan = (await response.Content.ReadFromJsonAsync<RenameRecoveryDecision>(cancellationToken: stopping))?.Plan;
+            }
+            if (plan is null) return;
+            TraceWorker("Group rename recovery: claimed recorded group.");
+            if (!WeChatWindows.IsDesktopIdle()) return;
+            if (!WeChatWindows.IsMainForeground(pid, config.WeChatWindowHandle)
+                && !WeChatWindows.TryFocusLoggedIn(pid, config.WeChatWindowHandle, waitForIdle: true)) return;
+            if (!WeChatWindows.IsMainForeground(pid, config.WeChatWindowHandle)) return;
+            var resolved = await ReadWorkerState<Config>(api, "config?resolve=1", stopping);
+            if (resolved is not { GroupReady: true, ConnectionChecking: false } || resolved.Revision != config.Revision
+                || resolved.WeChatProcessId != pid || string.IsNullOrWhiteSpace(resolved.OwnerAlias)) return;
+            SupperMouseKey.CanUseDesktopInput = () => WeChatWindows.IsForeground(pid);
+            using var session = BridgeSession.Open(pid, resolved.OwnerAlias);
+            var client = session.Client;
+            if (!string.Equals(client.Alias, resolved.OwnerAlias, StringComparison.OrdinalIgnoreCase)) return;
+            async Task<bool> Authorized()
+            {
+                if (!await StillCurrent(api, config.Revision, stopping, finishing: "group")
+                    || !WeChatWindows.IsMainForeground(pid, config.WeChatWindowHandle)) return false;
+                using var verify = await SendJson(api, "rename-verify", plan, stopping);
+                verify.EnsureSuccessStatusCode();
+                return (await verify.Content.ReadFromJsonAsync<FocusDecision>(cancellationToken: stopping))?.Allowed == true;
+            }
+            if (!await Authorized()) return;
+            if (await client.GetOnlyTitle() != plan.CurrentName && !await client.Conversations.Search(plan.CurrentName))
+                throw new InvalidOperationException("The recorded group could not be opened for rename recovery.");
+            TraceWorker("Group rename recovery: checking group members.");
+            if (!await Authorized() || !await RenameVerifiedGroup(client, plan.CurrentName, plan.RequestedName,
+                    plan.Customer.Name, plan.Adviser.Name, Authorized))
+                throw new InvalidOperationException("The recorded group rename could not be verified.");
+            using var result = await SendJson(api, "rename-complete", plan, stopping);
+            result.EnsureSuccessStatusCode();
+            if ((await result.Content.ReadFromJsonAsync<ResultStatus>(cancellationToken: stopping))?.Ok != true)
+                throw new InvalidOperationException("The completed group rename could not be recorded.");
+            completed = true;
+            TraceWorker("Group rename recovery: verified and completed.");
+        }
+        catch (Exception error)
+        {
+            TraceWorkerError("group-rename-recovery", error);
+        }
+        finally
+        {
+            if (plan is not null && !completed)
+            {
+                try { using var response = await SendJson(api, "rename-release", new { plan.Id }, CancellationToken.None); }
+                catch (Exception error) { TraceWorkerError("group-rename-release", error); }
+            }
+        }
     }
 
     private static async Task<bool> ProcessBackgroundMessage(HttpClient api, Config config, CancellationToken stopping,
@@ -1377,7 +1452,7 @@ internal static class GroupWorker
     };
 
     internal static async Task<bool> RenameVerifiedGroup(WeChatClient client, string currentName, string requestedName,
-        string customer, string adviser)
+        string customer, string adviser, Func<Task<bool>>? authorize = null)
     {
         var active = await client.GetTitle();
         if (active.HeaderType != ChatType.群聊 || active.Title != currentName || active.ChatNumber != 3)
@@ -1392,8 +1467,7 @@ internal static class GroupWorker
             var info = window.FindFirstDescendant(condition => condition.ByControlType(ControlType.Button).And(
                 condition.ByAutomationId("content_view.top_content_view.title_h_view.right_v_view.right_content_h_view.right_content_v_view.right_ui_.more_button")));
             if (info?.IsEnabled != true) return false;
-            SupperMouseKey.CheckDesktopInput();
-            info.Click();
+            if (!ClickGroupInfoForRename(window, info)) return false;
             for (var attempt = 0; attempt < 12; attempt++)
             {
                 await Task.Delay(150);
@@ -1406,6 +1480,9 @@ internal static class GroupWorker
             condition.ByAutomationId("chat_member_list")).And(condition.ByClassName("QFReuseGridWidget")));
         if (grid is null)
         {
+            // Recovery must verify the exact recorded members in the live UI;
+            // the generic fallback cannot establish that identity.
+            if (authorize is not null) return false;
             if (await client.GetOnlyTitle() != currentName) return false;
             var fallback = await client.RenameActiveGroup(currentName, requestedName);
             return fallback.Success && fallback.Value == requestedName && await client.GetOnlyTitle() == requestedName;
@@ -1418,6 +1495,8 @@ internal static class GroupWorker
             TraceWorker("Group rename: member verification did not match the created group.");
             return false;
         }
+        if (authorize is not null && !await authorize()) return false;
+        if (currentName == requestedName) return true;
 
         // In the three-person layout, the name row follows two rows of avatars and controls.
         // Scale its position by the drawer width, and require the line editor at that position before typing.
@@ -1442,6 +1521,9 @@ internal static class GroupWorker
             return false;
         }
 
+        if (authorize is not null && !await authorize()) return false;
+        if (FocusedGroupNameField(window, bounds, point) is not { } focused || !focused.Equals(field)
+            || await client.GetOnlyTitle() != currentName) return false;
         SupperMouseKey.CheckDesktopInput();
         field.Text = requestedName;
         if (field.Text != requestedName)
@@ -1449,6 +1531,9 @@ internal static class GroupWorker
             TraceWorker("Group rename: WeChat did not accept the name in the editor.");
             return false;
         }
+        if (authorize is not null && !await authorize()) return false;
+        if (FocusedGroupNameField(window, bounds, point) is not { } ready || !ready.Equals(field)
+            || await client.GetOnlyTitle() != currentName) return false;
         SupperMouseKey.CheckDesktopInput();
         SupperMouseKey.Enter();
 
@@ -1465,8 +1550,7 @@ internal static class GroupWorker
                 var confirm = dialog?.FindFirstDescendant(condition => condition.ByControlType(ControlType.Button)
                     .And(condition.ByName("修改").Or(condition.ByName("Change")).Or(condition.ByName("Confirm"))));
                 if (confirm?.IsEnabled != true) return false;
-                SupperMouseKey.CheckDesktopInput();
-                confirm.Click();
+                if (!await ConfirmGroupRename(client, window, currentName, authorize)) return false;
                 break;
             }
             await Task.Delay(150);
@@ -1477,6 +1561,133 @@ internal static class GroupWorker
             await Task.Delay(150);
         }
         return false;
+    }
+
+    internal static async Task<bool> ConfirmGroupRename(WeChatClient client, Window window,
+        string currentName, Func<Task<bool>>? authorize)
+    {
+        if (await client.GetOnlyTitle() != currentName || (authorize is not null && !await authorize())) return false;
+        var dialogs = window.FindAllDescendants(condition => condition.ByControlType(ControlType.Window)
+            .And(condition.ByClassName("mmui::XDialog")))
+            .Where(dialog => !dialog.Properties.IsOffscreen.ValueOrDefault).ToArray();
+        if (dialogs.Length != 1) return false;
+        var dialog = dialogs[0];
+        var prompts = dialog.FindAllDescendants(condition => condition.ByControlType(ControlType.Text)
+            .And(condition.ByName("修改群聊名称？").Or(condition.ByName("修改群聊名稱？"))
+                .Or(condition.ByName("Change Group Name?"))));
+        var buttons = dialog.FindAllDescendants(condition => condition.ByControlType(ControlType.Button)
+            .And(condition.ByName("修改").Or(condition.ByName("Change")).Or(condition.ByName("Confirm"))));
+        if (prompts.Length != 1 || buttons.Length != 1 || !buttons[0].IsEnabled
+            || buttons[0].Properties.IsOffscreen.ValueOrDefault)
+        {
+            TraceWorker("Group rename: confirmation dialog or invoke action could not be verified.");
+            return false;
+        }
+        var bounds = buttons[0].BoundingRectangle;
+        var point = new System.Drawing.Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+        var reason = VerifyRenameConfirmPoint(dialog, buttons[0], point);
+        if (reason != "ok")
+        {
+            TraceWorker("Group rename: confirmation button verification failed: " + reason);
+            return false;
+        }
+        if (authorize is not null && !await authorize()) return false;
+        SupperMouseKey.CheckDesktopInput();
+        reason = VerifyRenameConfirmPoint(dialog, buttons[0], point);
+        if (reason != "ok") { TraceWorker("Group rename: confirmation recheck failed: " + reason); return false; }
+        TraceWorker("Group rename: clicking verified confirmation button.");
+        SupperMouseKey.LeftClick(point);
+        return true;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+
+    internal static string VerifyRenameConfirmPoint(AutomationElement dialog, AutomationElement button,
+        System.Drawing.Point point)
+    {
+        try
+        {
+            var handle = dialog.Properties.NativeWindowHandle.ValueOrDefault;
+            if (handle == IntPtr.Zero || dialog.ClassName != "mmui::XDialog" ||
+                dialog.Properties.IsOffscreen.ValueOrDefault) return "dialog";
+            var root = GetAncestor(handle, 2);
+            if (root == IntPtr.Zero || GetAncestor(GetForegroundWindow(), 2) != root ||
+                GetAncestor(WindowFromPoint(point), 2) != root) return "foreground-or-occluded";
+            var matches = dialog.FindAllDescendants(cf => cf.ByControlType(ControlType.Button)
+                .And(cf.ByName("修改").Or(cf.ByName("Change")).Or(cf.ByName("Confirm"))));
+            if (matches.Length != 1 || !matches[0].Equals(button)) return "button-match";
+            if (button.ClassName != "mmui::XOutlineButton" || !button.IsEnabled ||
+                button.Properties.IsOffscreen.ValueOrDefault || !button.BoundingRectangle.Contains(point)) return "button";
+            bool IsAncestor(AutomationElement ancestor, AutomationElement node)
+            {
+                for (var depth = 0; node != null && depth < 40; depth++, node = node.GetParent())
+                    if (ancestor.Equals(node)) return true;
+                return false;
+            }
+            var current = button;
+            var rooted = false;
+            for (var depth = 0; current != null && depth < 40; depth++, current = current.GetParent())
+            {
+                if (current.Properties.IsOffscreen.ValueOrDefault || !current.BoundingRectangle.Contains(point)) return "clipped";
+                if (current.Equals(dialog)) { rooted = true; break; }
+            }
+            if (!rooted) return "unrooted";
+            foreach (var element in dialog.FindAllDescendants())
+            {
+                if (element.Properties.IsOffscreen.ValueOrDefault || !element.BoundingRectangle.Contains(point) ||
+                    IsAncestor(element, button) || IsAncestor(button, element)) continue;
+                var clipped = element.BoundingRectangle;
+                var ancestor = element.GetParent();
+                var overlapRooted = false;
+                for (var depth = 0; ancestor != null && depth < 40; depth++, ancestor = ancestor.GetParent())
+                {
+                    clipped = System.Drawing.Rectangle.Intersect(clipped, ancestor.BoundingRectangle);
+                    if (ancestor.Equals(dialog)) { overlapRooted = true; break; }
+                }
+                if (!overlapRooted || clipped.Contains(point)) return "overlap";
+            }
+            return "ok";
+        }
+        catch { return "exception"; }
+    }
+
+    internal static bool ClickGroupInfoForRename(Window window, AutomationElement info)
+    {
+        SupperMouseKey.CheckDesktopInput();
+        TraceWorker("Group rename: opening group information.");
+        try
+        {
+            info.Click();
+        }
+        catch (NoClickablePointException)
+        {
+            // Some WeChat builds expose this control without a UIA clickable point.
+            // Only use its centre after the same window and overlap checks used for creation.
+            var infoBounds = info.BoundingRectangle;
+            var infoPoint = new System.Drawing.Point(infoBounds.Left + infoBounds.Width / 2, infoBounds.Top + infoBounds.Height / 2);
+            var reason = OwnerGroup.VerifyChatInfoClick(window, info, infoPoint);
+            if (infoBounds.Width < 2 || infoBounds.Height < 2 || reason != "ok")
+            {
+                TraceWorker("Group rename: information button verification failed: " + reason);
+                return false;
+            }
+            SupperMouseKey.CheckDesktopInput();
+            reason = OwnerGroup.VerifyChatInfoClick(window, info, infoPoint);
+            if (reason != "ok")
+            {
+                TraceWorker("Group rename: information button recheck failed: " + reason);
+                return false;
+            }
+            SupperMouseKey.CheckDesktopInput();
+            SupperMouseKey.LeftClick(infoPoint);
+            TraceWorker("Group rename: information button verified fallback clicked.");
+        }
+        return true;
     }
 
     private static TextBox? FocusedGroupNameField(Window window, System.Drawing.Rectangle bounds, System.Drawing.Point point)

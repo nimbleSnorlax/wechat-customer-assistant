@@ -499,6 +499,140 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual(attempt["identity_status"], "candidate")
         self.assertEqual(attempt["group_candidate"], "new@chatroom")
 
+    def test_created_group_id_is_preserved_when_rename_fails(self):
+        def reader(selection):
+            if selection["mode"] == "group-snapshot":
+                return {"status": "ready", "groupIds": ["old@chatroom"]}
+            self.assertEqual(selection["groupName"], "Customer、Adviser")
+            return {"status": "candidate", "groupId": "new@chatroom"}
+        server.read_group_identity.side_effect = reader
+        self.configure(group=True)
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "Create a group")
+        self.scan()
+        event = self.group_next() | {"revision": self.revision}
+        plan = server.build_group_plan(event)["plan"]
+        self.assertTrue(server.begin_group_creation(event | {"id": plan["id"]})["allowed"])
+        receipt = {"id": plan["id"], "completedAt": "2026-12-04T10:00:00+00:00"}
+        server.finish_group_plan(receipt | {"state": "created", "members": ["Owner", "Customer", "Adviser"],
+                                            "actualGroupName": "Customer、Adviser"})
+        server.finish_group_plan(receipt | {"state": "welcomed"})
+        server.finish_group_plan(receipt | {"state": "renameFailed"})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with closing(server.database()) as db:
+                attempt = db.execute("SELECT state, identity_status, group_candidate FROM group_attempts "
+                                     "WHERE receipt_id=?", (plan["id"],)).fetchone()
+            if attempt["identity_status"]:
+                break
+            Event().wait(0.01)
+        self.assertEqual(tuple(attempt), ("renameFailed", "candidate", "new@chatroom"))
+
+    def test_stale_capture_cannot_overwrite_candidate_after_group_name_changes(self):
+        self.configure(group=True)
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "Create a group")
+        self.scan()
+        event = self.group_next() | {"revision": self.revision}
+        plan = server.build_group_plan(event)["plan"]
+        self.assertTrue(server.begin_group_creation(event | {"id": plan["id"]})["allowed"])
+        receipt = {"id": plan["id"], "completedAt": "2026-12-04T10:00:00+00:00"}
+        server.finish_group_plan(receipt | {"state": "created", "members": ["Owner", "Customer", "Adviser"]})
+        server.finish_group_plan(receipt | {"state": "welcomed"})
+        server.finish_group_plan(receipt | {"state": "completed", "actualGroupName": plan["groupName"]})
+        with closing(server.database()) as db, db:
+            row = db.execute("SELECT id FROM group_attempts WHERE receipt_id=?", (plan["id"],)).fetchone()
+            db.execute("UPDATE group_attempts SET identity_status='candidate',group_candidate='correct@chatroom' "
+                       "WHERE id=?", (row["id"],))
+        server.read_group_identity.return_value = {"status": "candidate", "groupId": "stale@chatroom"}
+        server.capture_group_id(row["id"], plan["id"], self.owner, chat, "fixture-adviser",
+                                "obsolete name", [], event["eventId"])
+        with closing(server.database()) as db:
+            candidate = db.execute("SELECT group_candidate FROM group_attempts WHERE id=?", (row["id"],)).fetchone()[0]
+        self.assertEqual(candidate, "correct@chatroom")
+
+    def test_old_rename_failure_backfills_only_verified_creation_records(self):
+        self.configure(group=True)
+        with closing(server.database()) as db, db:
+            for receipt, state, baseline in (("verified", "renameFailed", '["old@chatroom"]'),
+                                             ("uncertain", "uncertain", '[]'),
+                                             ("missing-baseline", "renameFailed", None)):
+                db.execute("INSERT INTO group_jobs VALUES (?,?,?,?)", (receipt, receipt, "Project", state))
+                db.execute("INSERT INTO group_attempts "
+                           "(receipt_id,customer_id,adviser_id,started_at,updated_at,state,actual_group_name,baseline) "
+                           "VALUES (?,?,?,'now','now',?,?,?)",
+                           (receipt, receipt, "fixture-adviser", state, "Customer、Adviser", baseline))
+        server.read_group_identity.return_value = {"status": "candidate", "groupId": "new@chatroom"}
+        with patch.object(server, "history_profile", return_value=self.owner):
+            server.backfill_failed_group_ids(self.account)
+        with closing(server.database()) as db:
+            rows = db.execute("SELECT receipt_id,identity_status,group_candidate FROM group_attempts ORDER BY id").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [("verified", "candidate", "new@chatroom"),
+                                                        ("uncertain", None, None), ("missing-baseline", None, None)])
+        server.read_group_identity.assert_called_once()
+
+    def test_rename_recovery_requires_configured_customer_and_unique_verified_recorded_group(self):
+        self.configure(group=True)
+        customer = self.people[0]
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_jobs VALUES ('receipt', ?, 'New group name', 'renameFailed')", (customer,))
+            db.execute("INSERT INTO group_attempts "
+                       "(receipt_id,customer_id,adviser_id,started_at,updated_at,state,actual_group_name,"
+                       "identity_status,group_candidate) VALUES ('receipt',?,'fixture-adviser','now','now',"
+                       "'renameFailed','Old group name','candidate','100@chatroom')", (customer,))
+        valid = {"status": "present", "membersVerified": True, "groupNameUnique": True, "groupName": "Old group name"}
+        server.read_group_identity.return_value = valid
+        result = server.group_rename_recovery_candidate(self.revision)
+        self.assertEqual((result["id"], result["groupId"], result["currentName"], result["requestedName"]),
+                         ("receipt", "100@chatroom", "Old group name", "New group name"))
+        for invalid in (valid | {"membersVerified": False}, valid | {"groupNameUnique": False},
+                        valid | {"groupName": "Unrelated group"}, valid | {"status": "unavailable"}):
+            server.read_group_identity.return_value = invalid
+            self.assertIsNone(server.group_rename_recovery_candidate(self.revision))
+        server.read_group_identity.return_value = valid
+        with closing(server.database()) as db, db:
+            db.execute("UPDATE group_attempts SET customer_id='not-configured' WHERE receipt_id='receipt'")
+        self.assertIsNone(server.group_rename_recovery_candidate(self.revision))
+        self.assertIsNone(server.group_rename_recovery_candidate("outdated-revision"))
+
+    def test_rename_recovery_claim_is_exclusive_and_restored_after_interruption(self):
+        self.configure(group=True)
+        customer = self.people[0]
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_jobs VALUES ('receipt', ?, 'New group name', 'renameFailed')", (customer,))
+            db.execute("INSERT INTO group_attempts "
+                       "(receipt_id,customer_id,adviser_id,started_at,updated_at,state,actual_group_name,"
+                       "identity_status,group_candidate) VALUES ('receipt',?,'fixture-adviser','now','now',"
+                       "'renameFailed','Old group name','candidate','100@chatroom')", (customer,))
+        server.read_group_identity.return_value = {"status": "present", "membersVerified": True,
+                                                   "groupNameUnique": True, "groupName": "Old group name"}
+        claimed = server.claim_group_rename_recovery(self.revision)
+        self.assertEqual(claimed["id"], "receipt")
+        self.assertTrue(server.verify_group_rename_recovery(claimed)["allowed"])
+        self.assertFalse(server.verify_group_rename_recovery(claimed | {"groupId": "other@chatroom"})["allowed"])
+        server.read_group_identity.return_value = {"status": "present", "membersVerified": False,
+                                                   "groupNameUnique": True, "groupName": "Old group name"}
+        self.assertFalse(server.verify_group_rename_recovery(claimed)["allowed"])
+        server.read_group_identity.return_value = {"status": "present", "membersVerified": True,
+                                                   "groupNameUnique": True, "groupName": "Old group name"}
+        self.assertIsNone(server.claim_group_rename_recovery(self.revision))
+        self.assertTrue(server.release_group_rename_recovery("receipt"))
+        self.assertFalse(server.release_group_rename_recovery("receipt"))
+        self.assertEqual(server.claim_group_rename_recovery(self.revision)["id"], "receipt")
+        server.recover_interrupted_operations()
+        with closing(server.database()) as db:
+            state = db.execute("SELECT state FROM group_jobs WHERE id='receipt'").fetchone()[0]
+        self.assertEqual(state, "renameFailed")
+        claimed = server.claim_group_rename_recovery(self.revision)
+        self.assertEqual(claimed["id"], "receipt")
+        self.assertFalse(server.finish_group_rename_recovery(claimed | {"groupId": "other@chatroom"})["ok"])
+        self.assertTrue(server.finish_group_rename_recovery(claimed)["ok"])
+        self.assertFalse(server.finish_group_rename_recovery(claimed)["ok"])
+        with closing(server.database()) as db:
+            self.assertEqual(db.execute("SELECT state FROM group_jobs WHERE id='receipt'").fetchone()[0], "completed")
+
     def test_group_prepared_for_an_old_message_cannot_start(self):
         self.configure(group=True)
         self.scan()

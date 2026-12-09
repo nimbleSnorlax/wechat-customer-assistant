@@ -198,6 +198,8 @@ internal static class WeChatWindows
     private static bool DesktopIdle(uint? lastInput) => lastInput is uint stamp
         && unchecked((uint)Environment.TickCount - stamp) >= RequiredIdleMilliseconds;
 
+    internal static bool IsDesktopIdle() => DesktopIdle(LastInputTime());
+
     internal static Rectangle ExpandedBounds(Rectangle bounds, Rectangle workArea, uint dpi, bool fillWorkArea)
     {
         var targetWidth = fillWorkArea ? workArea.Width : (int)(1050 * Math.Max(96u, dpi) / 96);

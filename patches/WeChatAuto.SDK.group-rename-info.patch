@@ -1,0 +1,13 @@
+--- a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+@@ -67,6 +67,10 @@ namespace WeChatAuto.Components
+         internal static bool VerifyChatInfoPoint(AutomationElement window, AutomationElement button, System.Drawing.Point point) =>
+             VerifyGroupButtonPoint(window, button, point, false) == "ok";
+ 
++        // Expose the same fail-closed check to the group rename workflow.
++        public static string VerifyChatInfoClick(AutomationElement window, AutomationElement button, System.Drawing.Point point) =>
++            VerifyGroupButtonPoint(window, button, point, false);
++
+         internal static bool VerifyMemberAddPoint(AutomationElement window, AutomationElement button, System.Drawing.Point point) =>
+             VerifyGroupButtonPoint(window, button, point, true) == "ok";
+ 

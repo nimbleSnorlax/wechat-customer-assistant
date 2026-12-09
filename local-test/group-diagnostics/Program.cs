@@ -10,6 +10,101 @@ using WeChatAuto.Utils;
 using WeAutoCommon.Models;
 using WeAutoCommon.Enums;
 
+// Inspect a pending rename confirmation without submitting it.
+if (args.Length == 2 && args[0] == "--rename-confirm-probe")
+{
+    DpiProbe.EnablePerMonitorDpi();
+    using var automation = new UIA3Automation();
+    var dialog = automation.FromHandle(new IntPtr(long.Parse(args[1])));
+    var buttons = dialog.FindAllDescendants(cf => cf.ByControlType(ControlType.Button).And(cf.ByName("修改")));
+    var prompts = dialog.FindAllDescendants(cf => cf.ByControlType(ControlType.Text).And(cf.ByName("修改群聊名称？")));
+    Console.WriteLine($"dialogClass={dialog.ClassName}; bounds={dialog.BoundingRectangle}; prompts={prompts.Length}; buttons={buttons.Length}");
+    if (buttons.Length != 1 || prompts.Length != 1) { Environment.ExitCode = 1; return; }
+    var button = buttons[0];
+    Console.WriteLine($"buttonClass={button.ClassName}; bounds={button.BoundingRectangle}; enabled={button.IsEnabled}; offscreen={button.Properties.IsOffscreen.ValueOrDefault}; invokeSupported={button.Patterns.Invoke.IsSupported}");
+    try { Console.WriteLine($"clickablePoint={button.GetClickablePoint()}"); }
+    catch (Exception ex) { Console.WriteLine($"clickableError={ex.GetType().Name}"); }
+    var verify = Assembly.Load("WeChatBridge").GetType("GroupWorker", throwOnError: true)!
+        .GetMethod("VerifyRenameConfirmPoint", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var bounds = button.BoundingRectangle;
+    var center = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+    var valid = (string)verify.Invoke(null, [dialog, button, center])!;
+    var outside = (string)verify.Invoke(null, [dialog, button, new Point(bounds.Right + 1, center.Y)])!;
+    Console.WriteLine($"confirmationChecks valid={valid}; outside={outside}");
+    if (valid != "ok" || outside == "ok") Environment.ExitCode = 1;
+    return;
+}
+
+// Exercise the production rename workflow on the selected authorized test group.
+// All names are exact, and the production workflow verifies its live members before editing.
+if (args.Length == 6 && args[0] == "--rename-group-test")
+{
+    DpiProbe.EnablePerMonitorDpi();
+    var pid = int.Parse(args[1]);
+    var bridge = Assembly.Load("WeChatBridge");
+    var windowsType = bridge.GetType("WeChatWindows", throwOnError: true)!;
+    var foreground = windowsType.GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
+        .Single(method => method.Name == "IsForeground" && method.GetParameters().Length == 1);
+    SupperMouseKey.CanUseDesktopInput = () => (bool)foreground.Invoke(null, [pid])!;
+    SupperMouseKey.CheckDesktopInput();
+    var sessionType = bridge.GetType("BridgeSession", throwOnError: true)!;
+    using var session = (IDisposable)sessionType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
+        .Invoke(null, [pid, null])!;
+    var client = (WeChatClient)sessionType.GetProperty("Client", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(session)!;
+    var title = await client.GetTitle();
+    if (title.Title != args[2] || title.HeaderType != ChatType.群聊 || title.ChatNumber != 3)
+        throw new InvalidOperationException("The selected chat does not match the authorized three-member test group.");
+    Func<System.Threading.Tasks.Task<bool>> authorize = () => System.Threading.Tasks.Task.FromResult(
+        (bool)foreground.Invoke(null, [pid])!);
+    var method = bridge.GetType("GroupWorker", throwOnError: true)!
+        .GetMethod("RenameVerifiedGroup", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var renamed = await (System.Threading.Tasks.Task<bool>)method.Invoke(null,
+        [client, args[2], args[3], args[4], args[5], authorize])!;
+    var finalTitle = await client.GetTitle();
+    Console.WriteLine($"renameVerified={renamed}; title={finalTitle.Title}; members={finalTitle.ChatNumber}");
+    if (!renamed || finalTitle.Title != args[3] || finalTitle.ChatNumber != 3) Environment.ExitCode = 1;
+    return;
+}
+
+// Exercise the production rename workflow's information button on the already-open test group.
+// This probe does not edit the name, send a message, or create a group.
+if (args.Length == 3 && args[0] == "--rename-info-test")
+{
+    DpiProbe.EnablePerMonitorDpi();
+    var pid = int.Parse(args[1]);
+    var bridge = Assembly.Load("WeChatBridge");
+    var windowsType = bridge.GetType("WeChatWindows", throwOnError: true)!;
+    var foreground = windowsType.GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
+        .Single(method => method.Name == "IsForeground" && method.GetParameters().Length == 1);
+    SupperMouseKey.CanUseDesktopInput = () => (bool)foreground.Invoke(null, [pid])!;
+    SupperMouseKey.CheckDesktopInput();
+    var sessionType = bridge.GetType("BridgeSession", throwOnError: true)!;
+    using var session = (IDisposable)sessionType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
+        .Invoke(null, [pid, null])!;
+    var client = (WeChatClient)sessionType.GetProperty("Client", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(session)!;
+    var title = await client.GetTitle();
+    if (title.Title != args[2] || title.HeaderType != ChatType.群聊 || title.ChatNumber != 3)
+        throw new InvalidOperationException("The selected chat does not match the authorized three-member test group.");
+    var window = client.MainWindow;
+    var drawer = window.FindFirstDescendant(cf => cf.ByClassName("mmui::ChatRoomMemberInfoView"));
+    if (drawer?.Properties.IsOffscreen.ValueOrDefault == false)
+        throw new InvalidOperationException("Close the group information panel before this test.");
+    var info = window.FindFirstDescendant(cf => cf.ByControlType(ControlType.Button).And(
+        cf.ByAutomationId("content_view.top_content_view.title_h_view.right_v_view.right_content_h_view.right_content_v_view.right_ui_.more_button")))
+        ?? throw new InvalidOperationException("Group information button was not found.");
+    var method = bridge.GetType("GroupWorker", throwOnError: true)!
+        .GetMethod("ClickGroupInfoForRename", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var clicked = (bool)method.Invoke(null, [window, info])!;
+    await System.Threading.Tasks.Task.Delay(500);
+    drawer = window.FindFirstDescendant(cf => cf.ByClassName("mmui::ChatRoomMemberInfoView"));
+    var opened = drawer?.Properties.IsOffscreen.ValueOrDefault == false;
+    Console.WriteLine($"renameInfoClick={clicked}; groupInfoOpened={opened}");
+    if (!clicked || !opened) Environment.ExitCode = 1;
+    return;
+}
+
 // Inspect the confirmation button only; never submit the test group.
 if (args.Length == 2 && args[0] == "--picker-confirm-probe")
 {

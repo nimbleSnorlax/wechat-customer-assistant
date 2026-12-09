@@ -2555,6 +2555,7 @@ function renderOperation(item, kind) {
     const status = {
       completed: "群内欢迎语已发送",
       welcomed: "群内欢迎语已发送，正在改群名",
+      renameRecovering: "群内欢迎语已发送，正在核对并修改群名",
       welcomeFailed: "群内欢迎语未确认",
       renameFailed: "群内欢迎语已发送，群名修改未确认"
     }[item.welcomeStatus] || "群内欢迎语待确认";

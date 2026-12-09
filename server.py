@@ -588,6 +588,8 @@ def record_unconfirmed(connection, kind, receipt, details):
 def recover_interrupted_operations(directory=None):
     with closing(database(directory)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
+        # A rename recovery can be safely rechecked against its recorded group and current title.
+        connection.execute("UPDATE group_jobs SET state='renameFailed' WHERE state='renameRecovering'")
         for row in connection.execute("SELECT id,recipient,text FROM reply_jobs WHERE state IN ('sending','uncertain')"):
             record_unconfirmed(connection, "reply", row["id"], {"recipient": row["recipient"], "reply": row["text"]})
         for row in connection.execute("SELECT id,group_name FROM group_jobs WHERE state IN ('creating','uncertain')"):
@@ -1175,6 +1177,10 @@ def change_active_account(account, *, retain_background=False):
         AUTOMATION_STATUS.clear()
     if SDK_CHILD is not None and SDK_CHILD.poll() is None:
         SDK_CHILD.terminate()
+    if account is not None and account.get("config") is not None:
+        # Older releases did not capture a group ID until its rename completed.
+        # Backfill only confirmed creations, without opening chats or creating groups.
+        threading.Thread(target=backfill_failed_group_ids, args=(account,), daemon=True).start()
 
 
 def saved_workspace(profile, config):
@@ -4469,11 +4475,152 @@ def capture_group_id(attempt_id, receipt, owner, customer, adviser, name, baseli
         candidate, status = None, "unavailable"
     if request_account() is ACTIVE_ACCOUNT:
         with closing(database()) as connection, connection:
-            connection.execute("UPDATE group_attempts SET identity_status=?,group_candidate=?,updated_at=? "
-                               "WHERE id=? AND receipt_id=? AND state='completed' AND actual_group_name=?",
-                               (status, candidate, datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                                attempt_id, receipt, name))
+            updated = connection.execute(
+                "UPDATE group_attempts SET identity_status=?,group_candidate=?,updated_at=? "
+                "WHERE id=? AND receipt_id=? AND state IN ('created','welcomed','welcomeFailed','renameFailed','completed') "
+                "AND actual_group_name=? AND (identity_status IS NULL OR identity_status!='candidate' OR ?='candidate')",
+                (status, candidate, datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                 attempt_id, receipt, name, status))
+            if not updated.rowcount:
+                return  # A later transition or a stronger candidate won the race.
     app_diagnostic("group-id-" + status, event_id=event_id)
+
+
+def backfill_failed_group_ids(account):
+    token = REQUEST_ACCOUNT.set(account)
+    try:
+        owner = history_profile()
+        if not owner or account is not ACTIVE_ACCOUNT:
+            return
+        with closing(database()) as connection:
+            rows = connection.execute(
+                "SELECT a.id,a.receipt_id,a.customer_id,a.adviser_id,a.actual_group_name,a.baseline,a.event_id "
+                "FROM group_attempts a JOIN group_jobs j ON j.id=a.receipt_id "
+                "WHERE a.state='renameFailed' AND j.state='renameFailed' "
+                "AND a.id=(SELECT MAX(latest.id) FROM group_attempts latest WHERE latest.receipt_id=a.receipt_id) "
+                "AND a.actual_group_name IS NOT NULL AND a.baseline IS NOT NULL "
+                "AND (a.identity_status IS NULL OR a.identity_status='unavailable') "
+                "ORDER BY a.id DESC LIMIT 20").fetchall()
+        for row in rows:
+            if account is not ACTIVE_ACCOUNT or WORKBENCH_EXIT.is_set():
+                return
+            try:
+                baseline = json.loads(row["baseline"])
+            except (ValueError, TypeError):
+                continue
+            if (not isinstance(baseline, list) or len(baseline) > 20000 or
+                    any(not isinstance(item, str) or not item.endswith("@chatroom") for item in baseline)):
+                continue
+            capture_group_id(row["id"], row["receipt_id"], owner, row["customer_id"], row["adviser_id"],
+                             row["actual_group_name"], baseline, row["event_id"])
+    finally:
+        REQUEST_ACCOUNT.reset(token)
+
+
+def group_rename_recovery_candidate(revision, *, claimed_id=None):
+    """Find a recorded group for rename recovery without opening a conversation."""
+    settings = read_settings()
+    reply, group = settings["reply"], settings["group"]
+    catalog = read_wechat_tags() if reply["scope"] == "tags" else {}
+    targets = reply_targets(reply, catalog)
+    _, ready = automation_readiness(reply, group, targets, catalog)
+    if (not ready or AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set()
+            or request_account() is not ACTIVE_ACCOUNT or STATUS_CACHE[1].get("connectionChecking", True)
+            or revision != automation_revision(settings, catalog)):
+        return None
+    owner = history_profile()
+    if not owner:
+        return None
+    configured = {target["id"]: target for target in targets}
+    routes = {group_name_key(route["name"]): route["adviser"] for route in group["adviserRoutes"]}
+    with closing(database()) as connection:
+        rows = connection.execute(
+            "SELECT a.id AS attempt_id,a.receipt_id,a.customer_id,a.adviser_id,a.group_candidate,"
+            "a.actual_group_name,j.group_name FROM group_attempts a JOIN group_jobs j ON j.id=a.receipt_id "
+            "WHERE a.state='renameFailed' AND j.state=? AND (? IS NULL OR j.id=?) AND a.identity_status='candidate' "
+            "AND a.group_candidate IS NOT NULL AND a.actual_group_name IS NOT NULL "
+            "AND a.id=(SELECT MAX(latest.id) FROM group_attempts latest WHERE latest.receipt_id=a.receipt_id) "
+            "ORDER BY a.id DESC LIMIT 20", ("renameRecovering" if claimed_id else "renameFailed",
+                                             claimed_id, claimed_id)).fetchall()
+    for row in rows:
+        customer = configured.get(row["customer_id"])
+        if not customer:
+            continue
+        # Routing depends on the current contact's name and nickname, as it does for new messages.
+        contact = history_private_contact(customer["id"])
+        if not contact:
+            continue
+        adviser = select_group_adviser(contact, routes, group["adviser"])
+        if not adviser or adviser["id"] != row["adviser_id"]:
+            continue
+        identity = read_group_identity({"mode": "group-id-check", "owner": owner,
+                                        "groupId": row["group_candidate"], "customer": customer["id"],
+                                        "adviser": adviser["id"], "inviteCheck": True})
+        current_name = identity.get("groupName")
+        if (identity.get("status") != "present" or identity.get("membersVerified") is not True
+                or identity.get("groupNameUnique") is not True
+                or current_name not in (row["actual_group_name"], row["group_name"])):
+            continue
+        # A changed configuration or account invalidates the whole lookup.
+        if (request_account() is not ACTIVE_ACCOUNT or AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set()
+                or MOMENTS_DESKTOP_REQUESTED.is_set() or revision != automation_revision(read_settings(), catalog)):
+            return None
+        return {"id": row["receipt_id"], "groupId": row["group_candidate"], "currentName": current_name,
+                "requestedName": row["group_name"], "customer": contact, "adviser": adviser,
+                "revision": revision}
+    return None
+
+
+def claim_group_rename_recovery(revision):
+    candidate = group_rename_recovery_candidate(revision)
+    if not candidate:
+        return None
+    with closing(database()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if (request_account() is not ACTIVE_ACCOUNT or AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set()
+                or MOMENTS_DESKTOP_REQUESTED.is_set() or revision != automation_revision(read_settings())):
+            return None
+        changed = connection.execute(
+            "UPDATE group_jobs SET state='renameRecovering' WHERE id=? AND state='renameFailed' "
+            "AND EXISTS (SELECT 1 FROM group_attempts a WHERE a.receipt_id=group_jobs.id "
+            "AND a.id=(SELECT MAX(latest.id) FROM group_attempts latest WHERE latest.receipt_id=group_jobs.id) "
+            "AND a.state='renameFailed' AND a.identity_status='candidate' AND a.group_candidate=?)",
+            (candidate["id"], candidate["groupId"]))
+        return candidate if changed.rowcount else None
+
+
+def release_group_rename_recovery(receipt):
+    receipt = text_field(receipt, 40, "建群回执", True)
+    with closing(database()) as connection, connection:
+        changed = connection.execute("UPDATE group_jobs SET state='renameFailed' "
+                                     "WHERE id=? AND state='renameRecovering'", (receipt,))
+    return bool(changed.rowcount)
+
+
+def verify_group_rename_recovery(value):
+    receipt = text_field(value.get("id", ""), 40, "建群回执", True)
+    candidate = group_rename_recovery_candidate(value.get("revision"), claimed_id=receipt)
+    return {"allowed": bool(candidate and candidate["groupId"] == value.get("groupId")
+                            and candidate["currentName"] == value.get("currentName")
+                            and candidate["requestedName"] == value.get("requestedName"))}
+
+
+def finish_group_rename_recovery(value):
+    receipt = text_field(value.get("id", ""), 40, "建群回执", True)
+    group_id = text_field(value.get("groupId", ""), 160, "群编号", True)
+    requested = text_field(value.get("requestedName", ""), 160, "群名称", True)
+    with closing(database()) as connection:
+        row = connection.execute(
+            "SELECT j.group_name FROM group_jobs j JOIN group_attempts a ON a.receipt_id=j.id "
+            "WHERE j.id=? AND j.state='renameRecovering' AND a.state='renameFailed' "
+            "AND a.id=(SELECT MAX(latest.id) FROM group_attempts latest WHERE latest.receipt_id=j.id) "
+            "AND a.identity_status='candidate' AND a.group_candidate=?", (receipt, group_id)).fetchone()
+    if not row or row["group_name"] != requested or request_account() is not ACTIVE_ACCOUNT:
+        return {"ok": False}
+    finish_group_plan({"id": receipt, "state": "completed", "actualGroupName": requested})
+    with closing(database()) as connection:
+        row = connection.execute("SELECT state,group_name FROM group_jobs WHERE id=?", (receipt,)).fetchone()
+    return {"ok": bool(row and row["state"] == "completed" and row["group_name"] == requested)}
 
 
 def build_group_plan(value):
@@ -4708,7 +4855,7 @@ def finish_group_plan(value):
                 raise AppError("微信显示的群名与本次设置不一致。", 409)
             if state == "completed" and value.get("actualGroupName") is not None:
                 updated = connection.execute(
-                    "UPDATE group_jobs SET state=? WHERE id=? AND state IN ('created', 'welcomed', 'renameFailed')",
+                    "UPDATE group_jobs SET state=? WHERE id=? AND state IN ('created', 'welcomed', 'renameFailed', 'renameRecovering')",
                     (state, receipt))
             elif state in ("completed", "renameFailed"):
                 updated = connection.execute(
@@ -4732,7 +4879,7 @@ def finish_group_plan(value):
                 "UPDATE group_attempts SET state=?, updated_at=?, actual_group_name=COALESCE(?,actual_group_name) "
                 "WHERE id=(SELECT MAX(id) FROM group_attempts WHERE receipt_id=?)",
                 (state, datetime.now(timezone.utc).isoformat(timespec="milliseconds"), actual_name, receipt))
-            if state == "completed" and actual_name is not None:
+            if state in ("created", "completed") and actual_name is not None:
                 attempt = connection.execute("SELECT id,customer_id,adviser_id,baseline,event_id FROM group_attempts "
                                              "WHERE receipt_id=? ORDER BY id DESC LIMIT 1", (receipt,)).fetchone()
                 if attempt and attempt["baseline"] is not None:
@@ -5849,6 +5996,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(build_group_plan(self.payload()))
             if method == "POST" and path == "/api/group-worker/group-start":
                 return self.reply(begin_group_creation(self.payload()))
+            if method == "POST" and path == "/api/group-worker/rename-claim":
+                return self.reply({"plan": claim_group_rename_recovery(self.payload().get("revision"))})
+            if method == "POST" and path == "/api/group-worker/rename-verify":
+                return self.reply(verify_group_rename_recovery(self.payload()))
+            if method == "POST" and path == "/api/group-worker/rename-complete":
+                return self.reply(finish_group_rename_recovery(self.payload()))
+            if method == "POST" and path == "/api/group-worker/rename-release":
+                return self.reply({"ok": release_group_rename_recovery(self.payload().get("id"))})
             if method == "POST" and path == "/api/group-worker/invite-start":
                 return self.reply(begin_group_invitation(self.payload()))
             if method == "POST" and path == "/api/group-worker/invite-result":
