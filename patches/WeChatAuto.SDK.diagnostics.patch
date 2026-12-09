@@ -1,0 +1,51 @@
+--- a/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.pull.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/MessageMonitor.pull.cs
+@@ -41,6 +41,18 @@
+     /// </summary>
+     public partial class MessageMonitor : IDisposable
+     {
++        private static void TracePullStage(string stage)
++        {
++            var path = Environment.GetEnvironmentVariable("WECHAT_ASSISTANT_WORKER_TRACE");
++            if (string.IsNullOrEmpty(path)) return;
++            try
++            {
++                File.AppendAllText(path, $"{DateTimeOffset.Now:O} Worker stage: pull-{stage}.{Environment.NewLine}");
++            }
++            catch (IOException) { }
++            catch (UnauthorizedAccessException) { }
++        }
++
+         public List<string> businessMessageClassNames = new List<string>()
+         {
+             "mmui::ChatBubbleReferItemView",
+@@ -89,8 +101,10 @@
+                 if (options == null)
+                     options = new PullMessagesOptions();
+                 //首先定位who
++                TracePullStage("search-started");
+                 if (!this._Client.Conversations.SearchWhoCore(automation, who))
+                     return result;
++                TracePullStage("search-finished");
+                 var title = this._Client.ChatContent.ChatHeader.GetTitleCore(automation);
+                 if (title.Title != who)
+                     return result;
+@@ -115,13 +129,18 @@
+                         }
+                     }
+                     //确认至最底部
++                    TracePullStage("bottom-started");
+                     __GoBottom__(automation, options, root, token);
++                    TracePullStage("bottom-finished");
+                     //往上查找至指定数量的消息
+                     var allThisSessionMessageList = new List<SimpleMessageBubble>();
++                    TracePullStage("extract-started");
+                     result = _UpScrollAndFetchMessages(automation, maxFetchNumber, options, root, title, IsIncludeSystemMessage, token, allThisSessionMessageList);
++                    TracePullStage("extract-finished");
+                     __FixeThisSessionDate__(result, allThisSessionMessageList);
+                     __ProcessThisSessionDate__(result, title, token);  //处理日期问题
+                     __SaveToCacheAndDbWithPull__(result, title, options);  //保存消息列表缓存中
++                    TracePullStage("finished");
+                     System.Diagnostics.Debug.WriteLine($"===== 来自 {title.Title} 的消息 ======");
+                     foreach (var item in result)
+                     {

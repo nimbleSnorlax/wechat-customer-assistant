@@ -447,8 +447,11 @@ internal static class GroupWorker
         string? finishing = null)
     {
         var state = await ReadWorkerState<Config>(api, "config", stopping);
-        return state is { ConnectionChecking: false } && state.Revision == revision
+        var current = state is { ConnectionChecking: false } && state.Revision == revision
             && (state.Ready || finishing == "group" && state.GroupMayFinish || finishing == "reply" && state.ReplyMayFinish);
+        if (!current)
+            TraceWorker($"Worker stage: current-check-failed missing={state is null}, checking={state?.ConnectionChecking}, revision-match={state?.Revision == revision}, ready={state?.Ready}, reply-may-finish={state?.ReplyMayFinish}.");
+        return current;
     }
 
     private static async Task Post(HttpClient api, string path, object data)
@@ -666,7 +669,10 @@ internal static class GroupWorker
             delivery.EnsureSuccessStatusCode();
             var decision = await delivery.Content.ReadFromJsonAsync<DeliveryDecision>(cancellationToken: stopping);
             if (decision?.Allowed != true)
+            {
+                TraceWorker("Worker stage: reply-start-denied.");
                 return false;
+            }
             started = true;
             TraceWorker("Verified current incoming text; submitting reply.");
             await client.SendMessage(target.Name, plan.Text);

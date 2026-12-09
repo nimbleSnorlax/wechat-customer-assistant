@@ -39,6 +39,7 @@ AI 自动回复会参考同一私聊中最新来信之前的文字，默认最�
 git clone https://github.com/scottfly189/WeChatAuto.SDK.git WeChatAuto.SDK
 git -C WeChatAuto.SDK checkout --detach b9eaf32ea6f3ecd415d4f98c03fa2161610751e3
 git -C WeChatAuto.SDK apply ../patches/WeChatAuto.SDK.patch
+git -C WeChatAuto.SDK apply ../patches/WeChatAuto.SDK.diagnostics.patch
 git clone https://github.com/maomao3334/wechat-cli-plus.git .thirdparty/wechat-cli-plus
 git -C .thirdparty/wechat-cli-plus checkout --detach 75a322dd09c7c498536d10ff6935c5d52fd5fd2b
 python -m pip install --target .python pypdf==6.21.4
