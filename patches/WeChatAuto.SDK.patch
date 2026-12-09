@@ -1355,7 +1355,7 @@ index b19c083..3b24358 100644
 +			SupperMouseKey.CheckDesktopInput();
 +			if (input.Properties.IsOffscreen.ValueOrDefault || input.BoundingRectangle.IsEmpty)
 +				throw new InvalidOperationException("The chat input is not visible.");
-+			input.Click();
++			var bounds = input.BoundingRectangle; SupperMouseKey.MoveTo(new System.Drawing.Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2)); SupperMouseKey.CheckDesktopInput(); SupperMouseKey.LeftClick();
 +			RandomWait.Wait(100, 300);
  		}
  	}

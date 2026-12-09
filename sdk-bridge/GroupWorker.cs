@@ -534,7 +534,11 @@ internal static class GroupWorker
             ? http.StatusCode is { } code ? $" HTTP {(int)code}" : $" {http.HttpRequestError}" : "";
         var socket = error.GetBaseException() is SocketException inner ? $" {inner.SocketErrorCode}" : "";
         var reason = error is WeChatClientFactory.AccountVerificationException account ? $" {account.Reason}" : "";
-        TraceWorker($"{stage}: {error.GetType().Name}{status}{socket}{reason} ({method})");
+        var caller = new System.Diagnostics.StackTrace(error).GetFrames()
+            .Select(entry => entry.GetMethod())
+            .FirstOrDefault(entry => entry?.DeclaringType?.Namespace?.StartsWith("WeChatAuto.") == true);
+        var source = caller is null ? "" : $" from {caller.DeclaringType?.Name}.{caller.Name}";
+        TraceWorker($"{stage}: {error.GetType().Name}{status}{socket}{reason} ({method}){source}");
     }
     private static Task Result(HttpClient api, Plan plan, string state, string[]? members = null, string? actualGroupName = null) =>
         Post(api, "result", new { plan.Id, state, members, actualGroupName, completedAt = DateTimeOffset.Now.ToString("O") });
