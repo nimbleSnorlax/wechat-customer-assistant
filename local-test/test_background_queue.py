@@ -591,10 +591,14 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual((result["id"], result["groupId"], result["currentName"], result["requestedName"]),
                          ("receipt", "100@chatroom", "Old group name", "New group name"))
         self.assertEqual(server.read_group_identity.call_args.args[0]["recordedName"], "Old group name")
-        for invalid in (valid | {"membersVerified": False}, valid | {"groupNameUnique": False},
-                        valid | {"groupName": "Unrelated group"}, valid | {"status": "unavailable"}):
+        for invalid, reason in ((valid | {"membersVerified": False}, "rename-recovery-members-unverified"),
+                                (valid | {"groupNameUnique": False}, "rename-recovery-name-ambiguous"),
+                                (valid | {"groupName": "Unrelated group"}, "rename-recovery-name-changed"),
+                                (valid | {"status": "unavailable"}, "rename-recovery-id-unavailable")):
             server.read_group_identity.return_value = invalid
-            self.assertIsNone(server.group_rename_recovery_candidate(self.revision))
+            with patch.object(server, "app_diagnostic") as diagnostic:
+                self.assertIsNone(server.group_rename_recovery_candidate(self.revision))
+                diagnostic.assert_called_with(reason)
         server.read_group_identity.return_value = valid
         with closing(server.database()) as db, db:
             db.execute("UPDATE group_attempts SET customer_id='not-configured' WHERE receipt_id='receipt'")

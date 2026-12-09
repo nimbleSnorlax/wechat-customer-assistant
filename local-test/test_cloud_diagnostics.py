@@ -25,6 +25,9 @@ class CloudDiagnosticsTests(unittest.TestCase):
         self.assertIsNone(cloud.safe_line("not a timestamp"))
         self.assertIsNotNone(cloud.safe_line(prefix + "Inbox stage: queued-reply."))
         self.assertIsNotNone(cloud.safe_line(prefix + "Worker stage: account-verified."))
+        self.assertIsNotNone(cloud.safe_line(prefix + "Group rename recovery: claimed recorded group."))
+        self.assertIsNotNone(cloud.safe_line(prefix + "group-rename-recovery: InvalidOperationException (MoveNext)"))
+        self.assertIsNone(cloud.safe_line(prefix + "Group rename recovery: private customer data."))
 
     def test_group_diagnostics_upload_without_names_or_message_content(self):
         prefix = "2026-12-09T12:30:00+08:00 "

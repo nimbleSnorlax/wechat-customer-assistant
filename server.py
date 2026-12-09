@@ -102,6 +102,10 @@ APP_DIAGNOSTIC_EVENTS = frozenset({"scan-started", "queued-reply", "queued-group
     "group-id-detail-adviser-identity", "group-id-detail-duplicate-identities", "group-id-detail-too-many-groups",
     "group-id-detail-name-not-cached", "group-id-detail-default-title-unverified",
     "group-id-detail-members-not-matched", "group-id-detail-reader-failed",
+    "rename-recovery-customer-not-configured", "rename-recovery-contact-unavailable",
+    "rename-recovery-adviser-changed", "rename-recovery-id-unavailable",
+    "rename-recovery-members-unverified", "rename-recovery-name-ambiguous",
+    "rename-recovery-name-changed", "rename-recovery-eligible", "rename-recovery-claimed",
     "group-id-detail-reader-timeout", "group-id-detail-reader-invalid-result", "group-id-detail-reader-os-error",
     "reader-error", "source-verified", "source-changed", "source-unavailable", "queue-changed",
     "no-pending", "defer-reply", "defer-group", "defer-account", "queue-acknowledged",
@@ -4560,27 +4564,39 @@ def group_rename_recovery_candidate(revision, *, claimed_id=None):
     for row in rows:
         customer = configured.get(row["customer_id"])
         if not customer:
+            app_diagnostic("rename-recovery-customer-not-configured")
             continue
         # Routing depends on the current contact's name and nickname, as it does for new messages.
         contact = history_private_contact(customer["id"])
         if not contact:
+            app_diagnostic("rename-recovery-contact-unavailable")
             continue
         adviser = select_group_adviser(contact, routes, group["adviser"])
         if not adviser or adviser["id"] != row["adviser_id"]:
+            app_diagnostic("rename-recovery-adviser-changed")
             continue
         identity = read_group_identity({"mode": "group-id-check", "owner": owner,
                                         "groupId": row["group_candidate"], "customer": customer["id"],
                                         "adviser": adviser["id"], "inviteCheck": True,
                                         "recordedName": row["actual_group_name"]})
         current_name = identity.get("groupName")
-        if (identity.get("status") != "present" or identity.get("membersVerified") is not True
-                or identity.get("groupNameUnique") is not True
-                or current_name not in (row["actual_group_name"], row["group_name"])):
+        if identity.get("status") != "present":
+            app_diagnostic("rename-recovery-id-unavailable")
+            continue
+        if identity.get("membersVerified") is not True:
+            app_diagnostic("rename-recovery-members-unverified")
+            continue
+        if identity.get("groupNameUnique") is not True:
+            app_diagnostic("rename-recovery-name-ambiguous")
+            continue
+        if current_name not in (row["actual_group_name"], row["group_name"]):
+            app_diagnostic("rename-recovery-name-changed")
             continue
         # A changed configuration or account invalidates the whole lookup.
         if (request_account() is not ACTIVE_ACCOUNT or AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set()
                 or MOMENTS_DESKTOP_REQUESTED.is_set() or revision != automation_revision(read_settings(), catalog)):
             return None
+        app_diagnostic("rename-recovery-eligible")
         return {"id": row["receipt_id"], "groupId": row["group_candidate"], "currentName": current_name,
                 "requestedName": row["group_name"], "customer": contact, "adviser": adviser,
                 "revision": revision}
@@ -4602,7 +4618,10 @@ def claim_group_rename_recovery(revision):
             "AND a.id=(SELECT MAX(latest.id) FROM group_attempts latest WHERE latest.receipt_id=group_jobs.id) "
             "AND a.state='renameFailed' AND a.identity_status='candidate' AND a.group_candidate=?)",
             (candidate["id"], candidate["groupId"]))
-        return candidate if changed.rowcount else None
+        if changed.rowcount:
+            app_diagnostic("rename-recovery-claimed")
+            return candidate
+        return None
 
 
 def release_group_rename_recovery(receipt):

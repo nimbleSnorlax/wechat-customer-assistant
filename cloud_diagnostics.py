@@ -30,9 +30,15 @@ ALLOWED = (
     "Could not bring WeChat", "The local history account", "Reply skipped",
     "Verified current incoming text;", "Reply delivery confirmed.",
     "Image delivery could not be confirmed:", "Lookup notice deferred",
-    "Group rename:", "New incoming text queued.", "Listener registered.",
+    "Group rename:", "group-rename-recovery:", "group-rename-release:",
+    "New incoming text queued.", "Listener registered.",
     "Recovered incoming message", "Verified incoming message", "Worker stage:", "Inbox stage:",
 )
+RENAME_RECOVERY_EVENTS = {
+    "Group rename recovery: claimed recorded group.",
+    "Group rename recovery: checking group members.",
+    "Group rename recovery: verified and completed.",
+}
 
 
 class Blob(ctypes.Structure):
@@ -89,7 +95,7 @@ def safe_line(line: str):
     if not TIMESTAMP.match(line) or len(line) > 1200:
         return None
     message = TIMESTAMP.sub("", line, count=1)
-    if not SAFE_TEXT.fullmatch(message) or not message.startswith(ALLOWED):
+    if not SAFE_TEXT.fullmatch(message) or not (message.startswith(ALLOWED) or message in RENAME_RECOVERY_EVENTS):
         return None
     return line
 
