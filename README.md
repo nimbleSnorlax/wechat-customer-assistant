@@ -45,6 +45,7 @@ git -C WeChatAuto.SDK apply ../patches/WeChatAuto.SDK.group-click.patch
 git -C WeChatAuto.SDK apply ../patches/WeChatAuto.SDK.group-hit-test.patch
 git -C WeChatAuto.SDK apply ../patches/WeChatAuto.SDK.group-verification.patch
 git -C WeChatAuto.SDK apply ../patches/WeChatAuto.SDK.group-verification-diagnostics.patch
+git -C WeChatAuto.SDK apply ../patches/WeChatAuto.SDK.group-overlap-detail.patch
 git clone https://github.com/maomao3334/wechat-cli-plus.git .thirdparty/wechat-cli-plus
 git -C .thirdparty/wechat-cli-plus checkout --detach 75a322dd09c7c498536d10ff6935c5d52fd5fd2b
 python -m pip install --target .python pypdf==6.21.4

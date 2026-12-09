@@ -38,7 +38,8 @@ class CloudDiagnosticsTests(unittest.TestCase):
                   "failure-click-action-chat-info-retry", "failure-point-window-same-window",
                   "failure-foreground-window-other-process", "chat-info-verified-fallback",
                   "member-picker-verified-fallback", "button-verification-chat-info-ancestor-clipped-widget",
-                  "button-verification-chat-info-overlap-button-other", "button-recheck-member-child-dialog"]
+                  "button-verification-chat-info-overlap-button-other", "button-recheck-member-child-dialog",
+                  "button-verification-chat-info-overlap-pane-other-class-123456abcdef-parent-view-parentclass-fedcba654321-partial"]
         lines = [prefix + f"Worker stage: group-{event} event=1a2b3c4d5e6f elapsed_ms=1234."
                  for event in events]
         with TemporaryDirectory() as directory:

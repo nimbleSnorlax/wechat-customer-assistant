@@ -291,6 +291,15 @@ foreach (var (key, value, expected) in new[]
 }
 Console.WriteLine("Group click action and window relationship diagnostics passed.");
 
+var fingerprint = typeof(OwnerGroup).GetMethod("ClassFingerprint", BindingFlags.Static | BindingFlags.NonPublic)!;
+var privateClass = "customer@example.test";
+var fingerprintValue = (string)fingerprint.Invoke(null, [privateClass])!;
+if (fingerprintValue.Length != 12 || fingerprintValue.Any(c => !Uri.IsHexDigit(c)) ||
+    fingerprintValue.Contains(privateClass) || !Equals(fingerprint.Invoke(null, [privateClass]), fingerprintValue) ||
+    Equals(fingerprint.Invoke(null, ["another-class"]), fingerprintValue))
+    throw new InvalidOperationException("Class fingerprints must be stable, distinct, and omit source text.");
+Console.WriteLine("Group overlap class fingerprints passed.");
+
 var inviteFailure = worker.GetMethod("GroupInvitationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
 var invitationCases = new (string? Error, string Expected)[]
 {

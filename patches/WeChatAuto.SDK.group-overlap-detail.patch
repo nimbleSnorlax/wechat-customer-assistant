@@ -1,0 +1,39 @@
+diff --git a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+index 772a464..d831a58 100644
+--- a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+@@ -86,6 +86,25 @@ namespace WeChatAuto.Components
+             _ => "other"
+         };
+ 
++        // Class names are fingerprinted rather than logged: UIA providers can
++        // expose application-controlled strings, which may contain private data.
++        private static string ClassFingerprint(string className)
++        {
++            var bytes = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(className ?? ""));
++            return Convert.ToHexString(bytes).Substring(0, 12).ToLowerInvariant();
++        }
++
++        private static string OverlapDescription(AutomationElement element, AutomationElement window)
++        {
++            var parent = element.GetParent();
++            var bounds = element.BoundingRectangle;
++            var rootBounds = window.BoundingRectangle;
++            var coverage = bounds.Contains(rootBounds) ? "full" : "partial";
++            return $"overlap-{element.ControlType.ToString().ToLowerInvariant()}-{SafeVerificationClass(element)}" +
++                $"-class-{ClassFingerprint(element.ClassName)}-parent-{(parent == null ? "none" : SafeVerificationClass(parent))}" +
++                $"-parentclass-{ClassFingerprint(parent?.ClassName)}-{coverage}";
++        }
++
+         private static string VerifyGroupButtonPoint(AutomationElement window, AutomationElement button, System.Drawing.Point point, bool member)
+         {
+             try
+@@ -161,7 +180,7 @@ namespace WeChatAuto.Components
+                         if (ancestor.Equals(window)) { reachedRoot = true; break; }
+                     }
+                     if (!reachedRoot) return "overlap-unrooted";
+-                    if (clipped.Contains(point)) return "overlap-" + element.ControlType.ToString().ToLowerInvariant() + "-" + SafeVerificationClass(element);
++                    if (clipped.Contains(point)) return OverlapDescription(element, window);
+                 }
+                 // Re-read the target and frontmost window after walking the tree.
+                 return button.IsEnabled && !button.Properties.IsOffscreen.ValueOrDefault &&
