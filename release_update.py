@@ -315,9 +315,11 @@ def packaged_server(root):
     publisher = (root / "sdk-bridge" / "MomentsPublisher.cs").read_text(encoding="utf-8")
     video = (root / "sdk-bridge" / "PrepareMomentsVideo.cs").read_text(encoding="utf-8")
     knowledge_picker = (root / "installer" / "KnowledgePicker.cs").read_text(encoding="utf-8")
+    diagnostics = (root / "cloud_diagnostics.py").read_text(encoding="utf-8")
     return (server.replace('MOMENTS_DESKTOP_SOURCE = ""', f"MOMENTS_DESKTOP_SOURCE = {publisher!r}", 1)
             .replace('MOMENTS_VIDEO_SOURCE = ""', f"MOMENTS_VIDEO_SOURCE = {video!r}", 1)
-            .replace('KNOWLEDGE_PICKER_SOURCE = ""', f"KNOWLEDGE_PICKER_SOURCE = {knowledge_picker!r}", 1))
+            .replace('KNOWLEDGE_PICKER_SOURCE = ""', f"KNOWLEDGE_PICKER_SOURCE = {knowledge_picker!r}", 1)
+            .replace('CLOUD_DIAGNOSTICS_SOURCE = ""', f"CLOUD_DIAGNOSTICS_SOURCE = {diagnostics!r}", 1))
 
 
 def build_package(root, value):

@@ -39,6 +39,13 @@ from xml.etree import ElementTree
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import release_update
+CLOUD_DIAGNOSTICS_SOURCE = ""
+if CLOUD_DIAGNOSTICS_SOURCE:
+    import types
+    cloud_diagnostics = types.ModuleType("cloud_diagnostics")
+    exec(CLOUD_DIAGNOSTICS_SOURCE, cloud_diagnostics.__dict__)
+else:
+    import cloud_diagnostics
 APP_HOME = Path(os.environ.get("WECHAT_ASSISTANT_HOME", ROOT)).resolve()
 DATA = Path(os.environ.get("WECHAT_ASSISTANT_DATA", APP_HOME / "data"))
 BUNDLED_READER = APP_HOME / "runtime" / "wechat-reader.py"
@@ -5278,6 +5285,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(edit_history_card(int(path.rsplit("/", 1)[1]), self.payload()))
         if method == "POST" and path == "/api/update/install":
             return self.install_update()
+        if path == "/api/cloud-diagnostics" and method in {"GET", "POST"}:
+            marker = DATA / "cloud-diagnostics-enabled"
+            if method == "POST":
+                value = self.payload().get("enabled")
+                if type(value) is not bool:
+                    raise AppError("请选择是否开启云端日志。")
+                if value:
+                    try:
+                        cloud_diagnostics.load_device(DATA)
+                        cloud_diagnostics.write_json(DATA / "cloud-diagnostics-status.json", {"approved": False})
+                        marker.touch()
+                    except (OSError, ValueError, KeyError, TypeError):
+                        raise AppError("无法在这台电脑上启用云端日志。", 503)
+                else:
+                    marker.unlink(missing_ok=True)
+            enabled = marker.is_file()
+            device = ""
+            if enabled:
+                try:
+                    device = (DATA / "cloud-diagnostics-id.txt").read_text(encoding="ascii").strip()
+                except OSError:
+                    pass
+            status = release_update.read_json(DATA / "cloud-diagnostics-status.json")
+            return self.reply({"enabled": enabled, "device": device[:16], "approved": enabled and status.get("approved") is True})
         if method == "POST" and path == "/api/wechat-tags/sync":
             return self.reply(sync_wechat_tags())
         if method == "POST" and path == "/api/automation-status":
@@ -5365,9 +5396,11 @@ if __name__ == "__main__":
         group_worker = threading.Thread(target=monitor_group_worker, args=(worker_stop, port), daemon=True)
         inbox_worker = threading.Thread(target=monitor_background_inbox, args=(worker_stop,), daemon=True)
         moments_worker = threading.Thread(target=monitor_moments, args=(worker_stop,), daemon=True)
+        diagnostic_worker = threading.Thread(target=cloud_diagnostics.monitor, args=(worker_stop, DATA), daemon=True)
         group_worker.start()
         inbox_worker.start()
         moments_worker.start()
+        diagnostic_worker.start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:

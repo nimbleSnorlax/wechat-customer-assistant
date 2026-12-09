@@ -712,6 +712,10 @@ legend { margin-block-end: .5rem }
               <button type="button" class="btn sm" id="refresh-account">刷新账号状态</button>
               <button type="button" class="btn sm" id="account-check-update">检查更新</button>
             </div>
+            <div class="account-tools">
+              <button type="button" class="btn sm" id="cloud-diagnostics-toggle">云端日志</button>
+              <span class="small" id="cloud-diagnostics-status" role="status">云端日志未启用</span>
+            </div>
           </div>
         </details>
       </div>
@@ -1527,6 +1531,27 @@ document.addEventListener("keydown",event => {
   }
 });
 $("refresh-account").addEventListener("click",() => pending($("refresh-account"),"正在检查",loadStatus));
+async function loadCloudDiagnostics() {
+  const status = await request("/api/cloud-diagnostics");
+  $("cloud-diagnostics-toggle").textContent = status.enabled ? "关闭云端日志" : "启用云端日志";
+  $("cloud-diagnostics-status").textContent = status.enabled
+    ? `${status.approved ? "已连接" : "等待设备核对"} · 设备标识 ${status.device}`
+    : "仅上传运行诊断，不上传聊天内容";
+  return status;
+}
+$("account-menu").addEventListener("toggle",() => {
+  if ($("account-menu").open) loadCloudDiagnostics().catch(() => {});
+});
+$("cloud-diagnostics-toggle").addEventListener("click",async () => {
+  const button = $("cloud-diagnostics-toggle");
+  button.disabled = true;
+  try {
+    const current = await loadCloudDiagnostics();
+    await jsonRequest("/api/cloud-diagnostics","POST",{enabled:!current.enabled});
+    await loadCloudDiagnostics();
+  } catch (error) { $("cloud-diagnostics-status").textContent = error.message; }
+  finally { button.disabled = false; }
+});
 let updateDialogTrigger = $("version-button");
 $("version-button").addEventListener("click",() => {
   closeDrawer(false);
