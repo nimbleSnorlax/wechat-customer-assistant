@@ -543,6 +543,13 @@ internal static class GroupWorker
             ? http.StatusCode is { } code ? $" HTTP {(int)code}" : $" {http.HttpRequestError}" : "";
         var socket = error.GetBaseException() is SocketException inner ? $" {inner.SocketErrorCode}" : "";
         var reason = error is WeChatClientFactory.AccountVerificationException account ? $" {account.Reason}" : "";
+        // Log only the fixed SDK button diagnostics; arbitrary exception messages may
+        // contain customer data and must not be uploaded to cloud diagnostics.
+        var buttonReasons = new[] { "按钮不可见或位置不在微信窗口内。", "按钮被遮挡或无法确认点击位置。" };
+        var buttonStages = new[] { "打开联系人选择", "重试打开联系人选择", "打开聊天信息", "重试打开聊天信息" };
+        var buttonReason = buttonStages.SelectMany(s => buttonReasons.Select(r => $"建群{s}：{r}"))
+            .FirstOrDefault(message => error.Message == message);
+        if (buttonReason is not null) reason += $" {buttonReason}";
         var caller = new System.Diagnostics.StackTrace(error).GetFrames()
             .Select(entry => entry.GetMethod())
             .FirstOrDefault(entry => entry?.DeclaringType?.Namespace?.StartsWith("WeChatAuto.") == true);
