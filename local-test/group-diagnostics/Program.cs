@@ -116,6 +116,21 @@ clickError.Data["group-click-step"] = "private data";
 if (!Equals(clickFailureStep.Invoke(null, [clickError]), "other"))
     throw new InvalidOperationException("Group click failure step must not expose unrecognized data.");
 Console.WriteLine("Group click failure step diagnostics passed.");
+var safeDiagnostic = worker.GetMethod("SafeGroupDiagnostic", BindingFlags.Static | BindingFlags.NonPublic)!;
+foreach (var (key, value, expected) in new[]
+{
+    ("group-click-action", "chat-info-retry", "chat-info-retry"),
+    ("group-point-window", "same-window", "same-window"),
+    ("group-foreground-window", "other-process", "other-process"),
+    ("group-point-window", "private customer name", "other"),
+    ("unknown-key", "same-window", "other")
+})
+{
+    clickError.Data[key] = value;
+    if (!Equals(safeDiagnostic.Invoke(null, [clickError, key]), expected))
+        throw new InvalidOperationException($"Unsafe or incorrect group diagnostic for {key}.");
+}
+Console.WriteLine("Group click action and window relationship diagnostics passed.");
 
 var inviteFailure = worker.GetMethod("GroupInvitationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
 var invitationCases = new (string? Error, string Expected)[]

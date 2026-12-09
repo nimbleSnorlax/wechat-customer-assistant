@@ -1255,6 +1255,9 @@ internal static class GroupWorker
             trace?.Invoke("failure-hr-" + unchecked((uint)error.HResult).ToString("X8"));
             trace?.Invoke("failure-site-" + GroupFailureSite(error));
             trace?.Invoke("failure-click-step-" + GroupClickFailureStep(error));
+            trace?.Invoke("failure-click-action-" + SafeGroupDiagnostic(error, "group-click-action"));
+            trace?.Invoke("failure-point-window-" + SafeGroupDiagnostic(error, "group-point-window"));
+            trace?.Invoke("failure-foreground-window-" + SafeGroupDiagnostic(error, "group-foreground-window"));
             await report(new(GroupFailureState(actionGranted, actionStarted, created, welcomeSent)));
             throw;
         }
@@ -1302,6 +1305,17 @@ internal static class GroupWorker
         var step = error.Data["group-click-step"] as string;
         return step is "input-check" or "button-bounds" or "window-bounds" or "button-state"
             or "hit-test" or "hit-parent" or "mouse-click" ? step : "other";
+    }
+
+    internal static string SafeGroupDiagnostic(Exception error, string key)
+    {
+        var value = error.Data[key] as string;
+        return key switch
+        {
+            "group-click-action" when value is "chat-info" or "chat-info-retry" or "member-picker" or "member-picker-retry" => value,
+            "group-point-window" or "group-foreground-window" when value is "none" or "unknown" or "same-window" or "same-process" or "other-process" => value,
+            _ => "other"
+        };
     }
 
     internal static string GroupFailureSiteFromMethods(IEnumerable<string> methods)
