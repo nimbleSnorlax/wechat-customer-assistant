@@ -3595,8 +3595,12 @@ def background_group_decision(inbox, chat, item, settings):
 def background_action(inbox, settings):
     pending = inbox["pending"]
     with BACKGROUND_LOCK:
-        waiting = sorted(pending.items(), key=lambda entry: (bool(entry[1].get("focusAttempted")), entry[1]["queuedAt"]))
-    for chat, item in waiting:
+        current = inbox.get("activeChat")
+        if current and current not in pending and BACKGROUND_SCAN_LOCK.locked():
+            return None
+        waiting = sorted(pending.items(), key=lambda entry: (entry[0] != current, entry[1]["queuedAt"]))
+    # Keep the current conversation at the head of the queue, including during retries.
+    for chat, item in waiting[:1]:
         deferred = inbox.get("desktopRetries", {}).get(item["eventId"], 0)
         if max(item.get("groupRetryAt", 0), item.get("replyRetryAt", 0), deferred) > time.monotonic():
             continue
@@ -3661,6 +3665,7 @@ def background_action(inbox, settings):
                     existing = existing_group_job(connection, group_id, item["formerGroupId"])
                 if not existing:
                     item["dispatched"] = True
+                    inbox["activeChat"] = chat
                     return item.copy()
                 item["groupEligible"] = False
             if item.get("replyCustomerId"):
@@ -3669,9 +3674,12 @@ def background_action(inbox, settings):
                                                 (item["eventId"],)).fetchone()
                 if not exists:
                     item["dispatched"] = True
+                    inbox["activeChat"] = chat
                     return item | {"groupCustomerId": None}
             forget_background_message(history_profile(), chat, item["eventId"])
             del pending[chat]
+            if inbox.get("activeChat") == chat:
+                inbox.pop("activeChat", None)
         # Keep each poll bounded even when many group-only messages arrive together.
         if group_id:
             return None
@@ -3772,7 +3780,7 @@ def collect_background_messages(inbox):
                 groups_at_start = {row["id"] for row in connection.execute(
                     "SELECT id FROM group_jobs WHERE state='prepared'")}
             with BACKGROUND_LOCK:
-                inbox.update(revision=key, started=now, seen={}, pending={}, contacts={},
+                inbox.update(revision=key, started=now, seen={}, pending={}, contacts={}, activeChat=None,
                              ownerAlias=owner_alias, ownerName=owner_name, adviserAccounts={},
                              readyAtStart=ready_at_start, groupsAtStart=groups_at_start,
                              desktopRetries={}, focusRetryAt=0.0, contactRetryAt={})
@@ -3806,7 +3814,7 @@ def collect_background_messages(inbox):
                 continue
             with BACKGROUND_LOCK:
                 prior = pending.pop(chat, None)
-            queued_at = prior["queuedAt"] if prior and not prior.get("dispatched") else stamp
+            queued_at = prior["queuedAt"] if prior else stamp
             reconnecting = first or stamp < inbox["started"]
             saved = saved_events.get(chat)
             recovering = bool(saved and stamp >= saved[0])
@@ -3967,7 +3975,9 @@ def next_background_message(revision):
                     del deferred[event]
         action = background_action(inbox, settings)
         reply = settings["reply"]
-        if action is None and reply["enabled"] and reply["mode"] == "model":
+        with BACKGROUND_LOCK:
+            has_pending = bool(inbox["pending"]) or bool(inbox.get("activeChat") and BACKGROUND_SCAN_LOCK.locked())
+        if action is None and not has_pending and reply["enabled"] and reply["mode"] == "model":
             return pending_held_reply(revision, profile, sessions, reply_targets(reply), deferred)
         return action
     finally:
@@ -4016,6 +4026,8 @@ def update_background_message(value, request_focus=False, defer=False):
                 connection.execute("DELETE FROM reply_jobs WHERE id=? AND state='ready' "
                                    "AND NOT EXISTS (SELECT 1 FROM reply_holds WHERE id=?)", (event, event))
             del pending[chat]
+            if BACKGROUND_INBOX.get("activeChat") == chat:
+                BACKGROUND_INBOX.pop("activeChat", None)
     return {"ok": True}
 
 

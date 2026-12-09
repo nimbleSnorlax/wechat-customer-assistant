@@ -128,8 +128,7 @@ class BackgroundQueueTests(unittest.TestCase):
             self.assertTrue(self.focus(item))
             self.assertFalse(self.focus(item))
             self.assertFalse(self.focus(self.next()))
-        self.assertEqual(self.next()["customerId"], second)
-        self.ack(self.next())
+        self.assertEqual(self.next()["customerId"], first)
         with patch.object(server.time, "monotonic", return_value=earliest_retry):
             server.MOMENTS_DESKTOP_REQUESTED.set()
             self.assertFalse(self.focus(item))
@@ -137,8 +136,10 @@ class BackgroundQueueTests(unittest.TestCase):
             self.assertEqual(self.next()["customerId"], first)
             self.assertTrue(self.focus(item))
             self.assertFalse(self.focus(item))
+        self.ack(item)
+        self.assertEqual(self.next()["customerId"], second)
 
-    def test_contact_verification_delay_only_applies_to_the_matching_message(self):
+    def test_contact_verification_retry_keeps_the_current_conversation(self):
         self.configure()
         self.scan()
         first, second = self.people[:2]
@@ -148,8 +149,6 @@ class BackgroundQueueTests(unittest.TestCase):
         failed = self.next()
         with patch.object(server.time, "monotonic", return_value=100):
             server.update_background_message(failed | {"revision": self.revision}, defer=True)
-            self.assertEqual(self.next()["customerId"], second)
-            self.ack(self.next())
             self.assertIsNone(self.next())
         with patch.object(server.time, "monotonic", return_value=100 + server.BACKGROUND_DESKTOP_RETRY_DELAY):
             self.assertEqual(self.next()["eventId"], failed["eventId"])
@@ -157,6 +156,33 @@ class BackgroundQueueTests(unittest.TestCase):
             self.scan()
             server.update_background_message(failed | {"revision": self.revision}, defer=True)
             self.assertEqual(self.next()["message"], "Newer message")
+            self.ack(self.next())
+            self.assertEqual(self.next()["customerId"], second)
+
+    def test_late_discovered_older_message_does_not_interrupt_current_customer(self):
+        self.configure()
+        self.scan()
+        first, second = self.people[:2]
+        self.receive(first, "Already being handled", seconds=2)
+        self.scan()
+        current = self.next()
+        self.receive(second, "Older message discovered later", seconds=1)
+        self.scan()
+        self.assertEqual(self.next()["eventId"], current["eventId"])
+        self.ack(current)
+        self.assertEqual(self.next()["customerId"], second)
+
+    def test_pending_retry_does_not_resume_another_held_conversation(self):
+        self.configure(reply="model")
+        self.scan()
+        first = self.people[0]
+        self.receive(first, "Still being handled")
+        self.scan()
+        item = self.next()
+        with patch.object(server, "pending_held_reply") as held, patch.object(server.time, "monotonic", return_value=100):
+            server.update_background_message(item | {"revision": self.revision}, defer=True)
+            self.assertIsNone(self.next())
+            held.assert_not_called()
 
     def test_verified_reconnection_restores_the_queue_and_reads_messages_during_the_gap(self):
         self.configure()
@@ -323,9 +349,9 @@ class BackgroundQueueTests(unittest.TestCase):
             self.assertIsNone(deciding.result(timeout=2))
         self.classify.side_effect = None
         current = self.next()
-        self.assertEqual(current["customerId"], second)
+        self.assertEqual(current["message"], "Latest request")
         self.ack(current)
-        self.assertEqual(self.next()["message"], "Latest request")
+        self.assertEqual(self.next()["customerId"], second)
 
     def test_new_message_during_reply_generation_discards_the_old_answer(self):
         self.configure(reply="model")
@@ -356,13 +382,12 @@ class BackgroundQueueTests(unittest.TestCase):
         self.ack(old)
         self.model_reply.side_effect = None
         current = self.next()
-        self.assertEqual(current["customerId"], second)
-        self.ack(current)
-        current = self.next()
         self.assertEqual(current["message"], "Additional detail")
         self.assertIsNotNone(self.reply_plan(current)["plan"])
         self.assertEqual(self.model_reply.call_args.kwargs["conversation"], earlier)
         self.ack(current)
+        self.assertEqual(self.next()["customerId"], second)
+        self.ack(self.next())
         self.assertIsNone(self.next())
 
     def test_ready_reply_cannot_start_after_a_newer_message_enters_the_queue(self):
@@ -397,11 +422,11 @@ class BackgroundQueueTests(unittest.TestCase):
         with closing(server.database()) as db:
             self.assertEqual(db.execute("SELECT state FROM reply_jobs WHERE id=?", (plan["id"],)).fetchone()[0], "sent")
         current = self.next()
-        self.assertEqual(current["customerId"], second)
+        self.assertEqual(current["message"], "Follow-up during send")
         self.ack(current)
-        self.assertEqual(self.next()["message"], "Follow-up during send")
+        self.assertEqual(self.next()["customerId"], second)
 
-    def test_slow_model_failure_does_not_keep_the_next_customer_waiting(self):
+    def test_model_retry_finishes_before_switching_customers(self):
         self.configure(reply="model")
         self.scan()
         first, second = self.people[:2]
@@ -414,11 +439,19 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual(item["customerId"], first)
         self.model_reply.side_effect = failed
         self.assertEqual(self.reply_plan(item), {"plan": None, "retry": True})
-        self.assertEqual(self.next()["customerId"], second)
+        self.assertIsNone(self.next())
         self.assertIn(first, self.inbox["pending"])
         retry_at = self.inbox["pending"][first]["replyRetryAt"]
         with patch.object(server.time, "monotonic", return_value=retry_at):
             self.assertEqual(self.reply_plan(self.next()), {"plan": None, "retry": True})
+            self.assertIsNone(self.next())
+        retry_at = self.inbox["pending"][first]["replyRetryAt"]
+        self.model_reply.side_effect = None
+        with patch.object(server.time, "monotonic", return_value=retry_at):
+            current = self.next()
+            self.assertEqual(current["customerId"], first)
+            self.assertIsNotNone(self.reply_plan(current)["plan"])
+            self.ack(current)
             self.assertEqual(self.next()["customerId"], second)
 
     def test_pending_message_survives_restart_and_uses_new_settings(self):
@@ -468,7 +501,7 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual([call.args[2] for call in cli.call_args_list], [200, 400])
         self.assertEqual(self.next()["customerId"], chat)
 
-    def test_slow_group_judgment_does_not_hold_fixed_reply_dispatch(self):
+    def test_slow_group_judgment_keeps_customer_order(self):
         self.configure(group=True)
         self.scan()
         first, second = self.people[:2]
@@ -488,7 +521,9 @@ class BackgroundQueueTests(unittest.TestCase):
             try:
                 self.assertIsNone(self.next())
                 self.assertTrue(started.wait(2))
-                for customer in (second, first):
+                for customer in (first, second):
+                    if "groupDeadline" not in self.inbox["pending"][customer]:
+                        self.assertIsNone(self.next())
                     deadline = self.inbox["pending"][customer]["groupDeadline"]
                     with patch.object(server.time, "monotonic", return_value=deadline):
                         action = self.next()
