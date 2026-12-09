@@ -36,6 +36,7 @@ internal static class GroupWorker
         string? GroupCustomerId = null, string? ReplyCustomerId = null,
         string? HoldText = null, bool ResumeReply = false, int TrailingImages = 0);
     private sealed record FocusDecision(bool Allowed);
+    private sealed record AnchorDecision(bool Matches);
     private sealed record DeliveryDecision(bool Allowed, string? ImagePath);
     private sealed record ReplyRecovery(string ContactId, string TextSha256, long ExpiresAt);
     private sealed record ReplyPlan(string Id, string Text);
@@ -559,11 +560,19 @@ internal static class GroupWorker
         if (config.BackgroundReceive)
         {
             var contact = await VerifyContact(client, target);
-            if (!AllowsReplyTags(config, contact) || !await IsReplyAnchor(client, target, incoming))
+            if (!AllowsReplyTags(config, contact))
             {
                 if (incoming.ResumeReply && WeChatWindows.IsForeground())
                     await AcknowledgeHold(api, incoming.EventId, "cancelled");
                 return true;
+            }
+            if (!await IsReplyAnchor(api, client, target, incoming, stopping))
+            {
+                if (incoming.ResumeReply && WeChatWindows.IsForeground())
+                    await AcknowledgeHold(api, incoming.EventId, "cancelled");
+                else if (!incoming.ResumeReply)
+                    await DeferBackgroundMessage(api, config, incoming, "reply", "contact_retrying");
+                return incoming.ResumeReply;
             }
         }
         var planTask = RequestReplyPlan(api, config, incoming, stopping);
@@ -618,7 +627,7 @@ internal static class GroupWorker
                 await Acknowledge("cancelled");
                 return true;
             }
-            var matchesIncoming = await IsReplyAnchor(client, target, incoming);
+            var matchesIncoming = await IsReplyAnchor(api, client, target, incoming, stopping);
             if (!matchesIncoming)
             {
                 TraceWorker($"Reply skipped (same incoming={matchesIncoming}, stopping={stopping.IsCancellationRequested}).");
@@ -736,13 +745,13 @@ internal static class GroupWorker
             await client.PauseMessageListener();
             paused = true;
             var selected = await VerifyContact(client, target);
-            if (!AllowsReplyTags(config, selected) || !await IsLatestIncoming(client, target, incoming)
+            if (!AllowsReplyTags(config, selected) || !await IsLatestIncoming(api, client, target, incoming, stopping)
                 || planTask.IsCompleted || !await StillCurrent(api, config.Revision))
                 return null;
             SupperMouseKey.CheckDesktopInput();
             started = true;
             await client.SendMessage(target.Name, text);
-            if (!await IsReplyAnchor(client, target, incoming with { HoldText = text }))
+            if (!await IsReplyAnchor(api, client, target, incoming with { HoldText = text }, stopping))
                 throw new InvalidOperationException("The lookup notice could not be confirmed.");
             await AcknowledgeHold(api, incoming.EventId, "sent");
             return text;
@@ -763,19 +772,29 @@ internal static class GroupWorker
         return config.ReplyTagRule == "exclude" ? !matches : matches;
     }
 
-    private static async Task<bool> IsLatestIncoming(WeChatClient client, Contact target, Candidate incoming)
+    private static async Task<bool> IsLatestIncoming(HttpClient api, WeChatClient client, Contact target,
+        Candidate incoming, CancellationToken stopping)
     {
         if (incoming.TrailingImages is < 0 or > 8) return false;
         var count = incoming.TrailingImages + 1;
         var recent = await ReadLatest(client, target.Name, count);
-        var matches = recent.Count >= count && MatchesIncoming(recent[^count], target, incoming)
-            && recent.TakeLast(incoming.TrailingImages).All(message =>
-                message.MessageType == MessageType.图片 && message.Who == target.Name);
+        var anchor = recent.Count >= count ? recent[^count] : null;
+        var sameContent = anchor?.MessageType == MessageType.文字
+            && TextHash(anchor.Message) == incoming.LastTextHash
+            && recent.TakeLast(incoming.TrailingImages).All(message => message.MessageType == MessageType.图片);
+        var matches = sameContent && MatchesIncoming(anchor!, target, incoming)
+            && recent.TakeLast(incoming.TrailingImages).All(message => message.Who == target.Name);
         if (!matches)
         {
-            var anchor = recent.Count >= count ? recent[^count] : null;
             TraceWorker($"Incoming check failed: count={recent.Count}/{count}, text={anchor?.MessageType == MessageType.文字}, "
                 + $"sender={anchor?.Who == target.Name}, content={anchor is not null && TextHash(anchor.Message) == incoming.LastTextHash}.");
+            if (sameContent && !incoming.ResumeReply && incoming.HoldText is null)
+            {
+                using var response = await SendJson(api, "background-verify-anchor",
+                    new { incoming.EventId, incoming.CustomerId }, stopping);
+                response.EnsureSuccessStatusCode();
+                matches = (await response.Content.ReadFromJsonAsync<AnchorDecision>(cancellationToken: stopping))?.Matches == true;
+            }
         }
         return matches;
     }
@@ -784,10 +803,11 @@ internal static class GroupWorker
         message.MessageType == MessageType.文字 && message.Who == target.Name
         && TextHash(message.Message) == incoming.LastTextHash;
 
-    private static async Task<bool> IsReplyAnchor(WeChatClient client, Contact target, Candidate incoming)
+    private static async Task<bool> IsReplyAnchor(HttpClient api, WeChatClient client, Contact target,
+        Candidate incoming, CancellationToken stopping)
     {
         if (incoming.HoldText is not { Length: > 0 } waiting)
-            return await IsLatestIncoming(client, target, incoming);
+            return await IsLatestIncoming(api, client, target, incoming, stopping);
         if (incoming.TrailingImages is < 0 or > 8) return false;
         var count = incoming.TrailingImages + 2;
         var recent = await ReadLatest(client, target.Name, count);
@@ -807,7 +827,7 @@ internal static class GroupWorker
         if (config.BackgroundReceive)
         {
             await VerifyContact(client, target);
-            if (!await IsLatestIncoming(client, target, incoming))
+            if (!await IsLatestIncoming(api, client, target, incoming, stopping))
                 throw new InvalidOperationException("The incoming message changed before group creation.");
         }
         using var response = await SendJson(api, "plan", new
@@ -840,7 +860,7 @@ internal static class GroupWorker
                 {
                     await VerifyContact(client, adviser);
                     await VerifyContact(client, target);
-                    return !config.BackgroundReceive || await IsLatestIncoming(client, target, incoming);
+                    return !config.BackgroundReceive || await IsLatestIncoming(api, client, target, incoming, stopping);
                 },
                 async () =>
                 {

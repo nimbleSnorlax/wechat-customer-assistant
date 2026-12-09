@@ -53,7 +53,7 @@ class BackgroundQueueTests(unittest.TestCase):
                            [("reply", json.dumps(reply)), ("group", json.dumps(group))])
         self.revision = server.automation_revision(server.read_settings())
 
-    def verified_messages(self, owner, chats, context_chats, context_limit):
+    def verified_messages(self, owner, chats, context_chats=(), context_limit=20):
         return {chat: self.messages[chat] for chat in chats if chat in self.messages}
 
     def receive(self, chat, text, seconds=1, *, context=None):
@@ -92,6 +92,53 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual(self.next()["customerId"], self.people[1])
         self.assertEqual(self.next()["customerId"], self.people[1])
         self.classify.assert_called_once()
+
+    def test_reply_only_ignores_unconfigured_conversation(self):
+        self.configure()
+        self.scan()
+        self.receive("fixture-outside-scope", "Do not open this conversation")
+        self.receive(self.people[0], "Configured conversation", seconds=2)
+        self.scan()
+        self.assertNotIn("fixture-outside-scope", self.inbox["pending"])
+        self.assertEqual(self.next()["customerId"], self.people[0])
+
+    def test_group_automation_uses_reply_contact_scope(self):
+        self.configure(reply=None, group=True)
+        self.scan()
+        self.receive("fixture-outside-scope", "Please create a group", seconds=1)
+        self.receive(self.people[0], "Please create a group", seconds=2)
+        self.scan()
+        self.assertNotIn("fixture-outside-scope", self.inbox["pending"])
+        item = self.next()
+        self.assertEqual(item["groupCustomerId"], self.people[0])
+        self.assertIsNone(item["replyCustomerId"])
+
+    def test_sender_fallback_rechecks_the_latest_source_and_queued_event(self):
+        self.configure()
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "Incoming message")
+        self.scan()
+        item = self.next()
+        self.assertTrue(server.verify_background_anchor(item)["matches"])
+        original = self.messages[chat].copy()
+        self.messages[chat]["text"] = ""  # The source reports a self-sent or unknown latest message.
+        self.assertFalse(server.verify_background_anchor(item)["matches"])
+        self.messages[chat] = original
+        def changed_during_read(*_):
+            self.inbox["pending"][chat]["trailingImages"] = 1
+            return {chat: original}
+        with patch.object(server, "read_background_texts", side_effect=changed_during_read):
+            self.assertFalse(server.verify_background_anchor(item)["matches"])
+        self.inbox["pending"][chat]["trailingImages"] = 0
+        self.receive(chat, "Newer message", seconds=2)
+        self.assertFalse(server.verify_background_anchor(item)["matches"])
+        self.scan()
+        newer = self.next()
+        self.assertFalse(server.verify_background_anchor(item)["matches"])
+        self.assertTrue(server.verify_background_anchor(newer)["matches"])
+        self.ack(newer)
+        self.assertFalse(server.verify_background_anchor(newer)["matches"])
 
     def test_multiple_customers_remain_queued_while_moments_uses_wechat(self):
         self.configure()

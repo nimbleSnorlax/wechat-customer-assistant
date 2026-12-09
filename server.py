@@ -3749,7 +3749,9 @@ def collect_background_messages(inbox):
         if not (reply_ready or group_ready):
             return None
         revision = automation_revision(settings, catalog)
-        reply_ids, reply_aliases, reply_owners = background_contact_index(targets if reply_ready else [])
+        # Group automation uses the same configured contact scope as auto-reply,
+        # even when only group automation is currently enabled.
+        reply_ids, reply_aliases, reply_owners = background_contact_index(targets)
         waiting_for_test_contact = reply_ready and not targets and test_contact_waiting(reply)
         routes = ({group_name_key(route["name"]): route["adviser"] for route in group["adviserRoutes"]}
                   if group_ready else {})
@@ -3814,7 +3816,7 @@ def collect_background_messages(inbox):
             chat = row.get("username")
             stamp, text = row["timestamp"], row.get("last_message")
             if (not isinstance(chat, str) or chat == profile or chat in SYSTEM_CONTACTS or chat.startswith("gh_")
-                    or (not (reply_aliases or group_ready or waiting_for_test_contact) and chat not in reply_ids)
+                    or (not (reply_aliases or waiting_for_test_contact) and chat not in reply_ids)
                     or stamp > now + 30 or not isinstance(text, str)):
                 continue
             text = text.strip()
@@ -3853,7 +3855,8 @@ def collect_background_messages(inbox):
                 known_contacts[chat] = person
             person = known_contacts.get(chat)
             alias = person["alias"].casefold() if person else ""
-            reply_id = chat if chat in reply_ids else reply_aliases.get(alias)
+            scoped_id = chat if chat in reply_ids else reply_aliases.get(alias)
+            reply_id = scoped_id if reply_ready else None
             test_match = (waiting_for_test_contact and not reconnecting and person
                           and reply["testContactName"].strip().casefold() in {
                               entry.strip().casefold() for entry in (person["name"], person.get("nickname", ""))
@@ -3861,8 +3864,9 @@ def collect_background_messages(inbox):
                           })
             if test_match:
                 reply_id = chat
+                scoped_id = chat
             adviser = None
-            if (check_group and alias and alias != owner_alias and alias not in adviser_aliases
+            if (check_group and scoped_id and alias and alias != owner_alias and alias not in adviser_aliases
                     and group_name_key(person["name"]) not in adviser_names
                     and group_name_key(person["name"]) != owner_name):
                 configured = select_group_adviser(person, routes, default_adviser)
@@ -3993,6 +3997,35 @@ def next_background_message(revision):
         return action
     finally:
         BACKGROUND_DISPATCH_LOCK.release()
+
+
+def verify_background_anchor(value):
+    """Re-read the latest private message before trusting its sender direction."""
+    event = value.get("eventId")
+    customer = value.get("customerId")
+    with BACKGROUND_LOCK:
+        inbox = BACKGROUND_INBOX
+        revision = inbox.get("revision")
+        match = next(((chat, item.copy()) for chat, item in inbox["pending"].items()
+                      if item["eventId"] == event and customer in
+                      (item.get("customerId"), item.get("replyCustomerId"), item.get("groupCustomerId"))), None)
+    if not match or not revision or revision[1] != history_profile():
+        return {"matches": False}
+    chat, item = match
+    row = read_background_texts(revision[1], [chat]).get(chat)
+    if not isinstance(row, dict) or type(row.get("timestamp")) is not int or not isinstance(row.get("text"), str):
+        return {"matches": False}
+    text_hash = hashlib.sha256(row["text"].encode()).hexdigest()
+    latest_event = hashlib.sha256(f"background\n{chat}\n{row['timestamp']}\n{text_hash}".encode()).hexdigest()
+    matches = (latest_event == event and text_hash == item.get("lastTextHash")
+               and row.get("trailingImages", 0) == item.get("trailingImages", 0))
+    with BACKGROUND_LOCK:
+        current = inbox["pending"].get(chat)
+        return {"matches": bool(matches and inbox is BACKGROUND_INBOX and inbox.get("revision") == revision
+                                and not AUTOMATION_PAUSED.is_set() and not WORKBENCH_EXIT.is_set()
+                                and current and current.get("eventId") == event
+                                and current.get("lastTextHash") == item.get("lastTextHash")
+                                and current.get("trailingImages", 0) == item.get("trailingImages", 0))}
 
 
 def update_background_message(value, request_focus=False, defer=False):
@@ -5153,6 +5186,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(update_background_message(self.payload()))
             if method == "POST" and path == "/api/group-worker/background-defer":
                 return self.reply(update_background_message(self.payload(), defer=True))
+            if method == "POST" and path == "/api/group-worker/background-verify-anchor":
+                return self.reply(verify_background_anchor(self.payload()))
             if method == "POST" and path == "/api/group-worker/state":
                 return self.reply(report_automation_status(self.payload()))
             if method == "POST" and path == "/api/group-worker/reply-plan":
