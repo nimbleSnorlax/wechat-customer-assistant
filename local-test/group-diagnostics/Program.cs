@@ -10,6 +10,33 @@ using WeChatAuto.Utils;
 using WeAutoCommon.Models;
 using WeAutoCommon.Enums;
 
+// Inspect the confirmation button only; never submit the test group.
+if (args.Length == 2 && args[0] == "--picker-confirm-probe")
+{
+    DpiProbe.EnablePerMonitorDpi();
+    using var automation = new UIA3Automation();
+    var picker = automation.FromHandle(new IntPtr(long.Parse(args[1])));
+    var buttons = picker.FindAllDescendants(cf => cf.ByControlType(ControlType.Button).And(cf.ByAutomationId("confirm_btn")));
+    Console.WriteLine($"buttonCount={buttons.Length}; picker={picker.BoundingRectangle}; handle={picker.Properties.NativeWindowHandle.ValueOrDefault}");
+    if (buttons.Length != 1) { Environment.ExitCode = 1; return; }
+    var button = buttons[0];
+    var bounds = button.BoundingRectangle;
+    var point = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+    Console.WriteLine($"buttonClass={button.ClassName}; enabled={button.IsEnabled}; offscreen={button.Properties.IsOffscreen.ValueOrDefault}; bounds={bounds}");
+    try { Console.WriteLine($"clickablePoint={button.GetClickablePoint()}"); }
+    catch (Exception ex) { Console.WriteLine($"clickableError={ex.GetType().Name}"); }
+    try { Console.WriteLine($"centerHit={automation.FromPoint(point).ControlType}"); }
+    catch (Exception ex) { Console.WriteLine($"centerHitError={ex.GetType().Name}; hr={unchecked((uint)ex.HResult):X8}"); }
+    var verify = typeof(OwnerGroup).GetMethod("VerifyPickerConfirmPoint", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var valid = (string)verify.Invoke(null, [picker, button, point])!;
+    var outside = (string)verify.Invoke(null, [picker, button, new Point(bounds.Right + 1, point.Y)])!;
+    Console.WriteLine($"confirmChecks valid={valid}; outside={outside}");
+    if (valid != "ok" || outside == "ok") Environment.ExitCode = 1;
+    foreach (var e in picker.FindAllDescendants().Where(e => !e.Properties.IsOffscreen.ValueOrDefault && e.BoundingRectangle.Contains(point)))
+        Console.WriteLine($"overlap={e.ControlType}; class={e.ClassName}; id={e.Properties.AutomationId.ValueOrDefault}; bounds={e.BoundingRectangle}");
+    return;
+}
+
 // Inspect the current test picker without selecting a contact or submitting it.
 if (args.Length == 3 && args[0] == "--picker-contact-probe")
 {
@@ -272,6 +299,9 @@ var cases = new (string? Error, string Expected)[]
     ("联系人位置核验失败：foreground", "adviser-point-foreground"),
     ("联系人位置复核失败。", "adviser-point-final-check"),
     ("联系人位置核验失败：客户隐私", "other"),
+    ("建群完成按钮位置核验失败：overlap", "confirm-point-overlap"),
+    ("建群完成按钮位置复核失败。", "confirm-point-final-check"),
+    ("建群完成按钮位置核验失败：客户隐私", "other"),
     ("没有找到当前私聊的添加成员按钮。", "add-member-button-missing"),
     ("未打开联系人选择窗口。", "member-picker-missing"),
     ("选择联系人窗口已经打开。", "member-picker-already-open"),

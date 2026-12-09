@@ -1,0 +1,87 @@
+diff --git a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+index de5d54a..573b2ed 100644
+--- a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+@@ -479,11 +479,17 @@ namespace WeChatAuto.Components
+                 var finishButton = finishButtonRetry.Result.AsButton();
+                 if (finishButton.IsEnabled)
+                 {
++                    var picker = FindSessionPicker();
++                    var point = finishButton.BoundingRectangle.Center();
++                    var verification = VerifyPickerConfirmPoint(picker, finishButton, point);
++                    if (verification != "ok")
++                        return Result.Fail("建群完成按钮位置核验失败：" + verification);
+                     SupperMouseKey.CheckDesktopInput();
++                    if (VerifyPickerConfirmPoint(picker, finishButton, point) != "ok")
++                        return Result.Fail("建群完成按钮位置复核失败。");
+                     beforeConfirmation?.Invoke();
+-                    // Some WeChat builds expose Invoke without executing the button.
+-                    // Do not retry confirmation: the result could be ambiguous.
+-                    finishButton.Click();
++                    // Submit once only. A failure after this point is uncertain.
++                    SupperMouseKey.LeftClick(point);
+                     RandomWait.Wait(1500, 5000);
+                     var closed = Retry.WhileTrue(() => FindSessionPicker() is { } picker
+                         && !picker.Properties.IsOffscreen.ValueOrDefault,
+@@ -526,6 +532,61 @@ namespace WeChatAuto.Components
+             _Client.MainWindow.FindFirstDescendant(cf => cf.ByControlType(ControlType.Window)
+                 .And(cf.ByClassName("mmui::SessionPickerWindow")));
+ 
++        private static string VerifyPickerConfirmPoint(AutomationElement picker, AutomationElement button,
++            System.Drawing.Point point)
++        {
++            try
++            {
++                if (picker == null || button == null) return "missing";
++                var handle = picker.Properties.NativeWindowHandle.ValueOrDefault;
++                if (handle == IntPtr.Zero) return "picker-handle";
++                if (picker.ClassName != "mmui::SessionPickerWindow" ||
++                    picker.Properties.IsOffscreen.ValueOrDefault) return "picker";
++                if (WindowRelation(GetForegroundWindow(), handle) != "same-window" ||
++                    WindowRelation(WindowFromPoint(point), handle) != "same-window") return "foreground";
++                var matches = picker.FindAllDescendants(cf => cf.ByControlType(ControlType.Button)
++                    .And(cf.ByAutomationId("confirm_btn")));
++                if (matches.Length != 1 || !matches[0].Equals(button)) return "match";
++                if (button.ClassName != "mmui::XButton" || !button.IsEnabled ||
++                    button.Properties.IsOffscreen.ValueOrDefault || !button.BoundingRectangle.Contains(point))
++                    return "button";
++                bool IsAncestor(AutomationElement ancestor, AutomationElement node)
++                {
++                    for (var depth = 0; node != null && depth < 40; depth++, node = node.GetParent())
++                        if (ancestor.Equals(node)) return true;
++                    return false;
++                }
++                var current = button;
++                var rooted = false;
++                for (var depth = 0; current != null && depth < 40; depth++, current = current.GetParent())
++                {
++                    if (current.Properties.IsOffscreen.ValueOrDefault || !current.BoundingRectangle.Contains(point))
++                        return "clipped";
++                    if (current.Equals(picker)) { rooted = true; break; }
++                }
++                if (!rooted) return "unrooted";
++                foreach (var element in picker.FindAllDescendants())
++                {
++                    if (element.Properties.IsOffscreen.ValueOrDefault || !element.BoundingRectangle.Contains(point) ||
++                        IsAncestor(element, button) || IsAncestor(button, element)) continue;
++                    var clipped = element.BoundingRectangle;
++                    var ancestor = element.GetParent();
++                    var overlapRooted = false;
++                    for (var depth = 0; ancestor != null && depth < 40; depth++, ancestor = ancestor.GetParent())
++                    {
++                        clipped = System.Drawing.Rectangle.Intersect(clipped, ancestor.BoundingRectangle);
++                        if (ancestor.Equals(picker)) { overlapRooted = true; break; }
++                    }
++                    if (!overlapRooted || clipped.Contains(point)) return "overlap";
++                }
++                return button.IsEnabled && !button.Properties.IsOffscreen.ValueOrDefault &&
++                    button.BoundingRectangle.Contains(point) &&
++                    WindowRelation(GetForegroundWindow(), handle) == "same-window" &&
++                    WindowRelation(WindowFromPoint(point), handle) == "same-window" ? "ok" : "recheck";
++            }
++            catch { return "exception"; }
++        }
++
+         // Qt may report no clickable point even for a visible search result.
+         // Only use its center after validating the unique, exact result, the
+         // foreground picker, its ancestor clipping and all overlapping controls.
