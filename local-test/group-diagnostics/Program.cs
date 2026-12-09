@@ -5,6 +5,159 @@ using System.Linq;
 using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
 using WeChatAuto.Components;
+using WeChatAuto.Extentions;
+using WeChatAuto.Utils;
+using WeAutoCommon.Models;
+using WeAutoCommon.Enums;
+
+// Exercise the product's real picker-opening step only. No contact is selected
+// and no group confirmation or message sending is performed.
+if (args.Length == 3 && args[0] == "--open-picker-test")
+{
+    DpiProbe.EnablePerMonitorDpi();
+    var pid = int.Parse(args[1]);
+    var bridge = Assembly.Load("WeChatBridge");
+    var windowsType = bridge.GetType("WeChatWindows", throwOnError: true)!;
+    var foreground = windowsType.GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
+        .Single(method => method.Name == "IsForeground" && method.GetParameters().Length == 1);
+    SupperMouseKey.CanUseDesktopInput = () => (bool)foreground.Invoke(null, [pid])!;
+    SupperMouseKey.CheckDesktopInput();
+    var sessionType = bridge.GetType("BridgeSession", throwOnError: true)!;
+    using var session = (IDisposable)sessionType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
+        .Invoke(null, [pid, null])!;
+    var client = (WeChatClient)sessionType.GetProperty("Client", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(session)!;
+    var title = await client.GetTitle();
+    if (title.Title != args[2] || title.HeaderType is not (ChatType.好友 or ChatType.企业微信))
+        throw new InvalidOperationException("The selected chat does not match the authorized test contact.");
+    var method = typeof(OwnerGroup).GetMethod("__ClickAddGroupButton", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    Action<string> progress = stage => Console.WriteLine($"productStage={stage}");
+    var result = await WeChatInvoker.Call(automation =>
+        (Result)method.Invoke(client.OwnerGroup, [automation, args[2], progress])!);
+    Console.WriteLine($"productPickerOpened={result.Success}; error={result.Error}");
+    if (!result.Success) Environment.ExitCode = 1;
+    return;
+}
+
+if (args.Length == 2 && args[0] is "--chat-button-probe" or "--chat-button-probe-aware" or "--member-button-probe-aware")
+{
+    var member = args[0] == "--member-button-probe-aware";
+    if (args[0] != "--chat-button-probe") Console.WriteLine($"dpiAware={DpiProbe.EnablePerMonitorDpi()}");
+    using var automation = new UIA3Automation();
+    var window = automation.FromHandle(new IntPtr(long.Parse(args[1])));
+    var id = member ? "single_chat_member_add" :
+        "content_view.top_content_view.title_h_view.right_v_view.right_content_h_view.right_content_v_view.right_ui_.more_button";
+    var buttons = window.FindAllDescendants(cf => cf.ByControlType(ControlType.Button).And(cf.ByAutomationId(id)));
+    Console.WriteLine($"buttonCount={buttons.Length}");
+    if (buttons.Length != 1) return;
+    var button = buttons[0];
+    if (member)
+    {
+        var ancestor = button;
+        for (var depth = 0; ancestor is not null && depth < 20; depth++, ancestor = ancestor.GetParent())
+        {
+            Console.WriteLine($"buttonAncestorDepth={depth}; type={ancestor.ControlType}; class={ancestor.ClassName}; id={ancestor.Properties.AutomationId.ValueOrDefault}; bounds={ancestor.BoundingRectangle}");
+            if (ancestor.Properties.AutomationId.ValueOrDefault == "chat_message_page")
+                foreach (var child in ancestor.FindAllChildren())
+                    Console.WriteLine($"pageChildType={child.ControlType}; class={child.ClassName}; id={child.Properties.AutomationId.ValueOrDefault}; bounds={child.BoundingRectangle}");
+        }
+    }
+    Console.WriteLine($"enabled={button.IsEnabled}; offscreen={button.Properties.IsOffscreen.ValueOrDefault}; invoke={button.Patterns.Invoke.IsSupported}; legacy={button.Patterns.LegacyIAccessible.IsSupported}");
+    try
+    {
+        var available = button.TryGetClickablePoint(out var point);
+        Console.WriteLine($"clickable={available}; inButton={available && button.BoundingRectangle.Contains(point)}; inWindow={available && window.BoundingRectangle.Contains(point)}");
+        if (available)
+        {
+            var hit = automation.FromPoint(point);
+            var matched = false;
+            for (var depth = 0; hit is not null && depth < 20; depth++, hit = hit.GetParent())
+                if (hit.Equals(button)) { matched = true; break; }
+            Console.WriteLine($"hitMatchesButton={matched}");
+        }
+    }
+    catch (Exception error)
+    {
+        Console.WriteLine($"probeError={error.GetType().Name}; hresult={unchecked((uint)error.HResult):X8}");
+    }
+    try
+    {
+        var bounds = button.BoundingRectangle;
+        var center = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+        var hit = automation.FromPoint(center);
+        var matched = false;
+        for (var depth = 0; hit is not null && depth < 20; depth++, hit = hit.GetParent())
+            if (hit.Equals(button)) { matched = true; break; }
+        Console.WriteLine($"centerHitMatchesButton={matched}");
+    }
+    catch (Exception error)
+    {
+        Console.WriteLine($"centerHitError={error.GetType().Name}; hresult={unchecked((uint)error.HResult):X8}");
+    }
+    var buttonBounds = button.BoundingRectangle;
+    Console.WriteLine($"buttonBounds={buttonBounds}; windowBounds={window.BoundingRectangle}");
+    MsaaProbe.Inspect(new Point(buttonBounds.Left + buttonBounds.Width / 2,
+        buttonBounds.Top + buttonBounds.Height / 2), buttonBounds, member ? "添加" : "聊天信息");
+    var verifyPoint = typeof(OwnerGroup).GetMethod("VerifyChatInfoPoint", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var buttonCenter = new Point(buttonBounds.Left + buttonBounds.Width / 2, buttonBounds.Top + buttonBounds.Height / 2);
+    if (!member)
+    {
+        Console.WriteLine($"verifiedChatInfoPoint={verifyPoint.Invoke(null, [window, button, buttonCenter])}");
+        Console.WriteLine($"verifiedOutsidePoint={verifyPoint.Invoke(null, [window, button, new Point(buttonBounds.Right + 20, buttonCenter.Y)])}");
+    }
+    else
+    {
+        var verifyMember = typeof(OwnerGroup).GetMethod("VerifyMemberAddPoint", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Console.WriteLine($"verifiedMemberPoint={verifyMember.Invoke(null, [window, button, buttonCenter])}");
+        Console.WriteLine($"verifiedOutsidePoint={verifyMember.Invoke(null, [window, button, new Point(buttonBounds.Right + 20, buttonCenter.Y)])}");
+    }
+    try
+    {
+        var point = new Point(buttonBounds.Left + buttonBounds.Width / 2, buttonBounds.Top + buttonBounds.Height / 2);
+        bool IsAncestor(FlaUI.Core.AutomationElements.AutomationElement candidate, FlaUI.Core.AutomationElements.AutomationElement element)
+        {
+            for (var depth = 0; element is not null && depth < 40; depth++, element = element.GetParent())
+                if (candidate.Equals(element)) return true;
+            return false;
+        }
+        var overlaps = window.FindAllDescendants().Where(element => element.Properties.IsOffscreen.IsSupported &&
+            !element.Properties.IsOffscreen.Value && element.BoundingRectangle.Contains(point) &&
+            !IsAncestor(element, button) && !IsAncestor(button, element)).ToArray();
+        Console.WriteLine($"unrelatedVisibleOverlapCount={overlaps.Length}");
+        foreach (var overlap in overlaps.Take(10))
+        {
+            Console.WriteLine($"overlapType={overlap.ControlType}; overlapClass={overlap.ClassName}; overlapBounds={overlap.BoundingRectangle}");
+            var parent = overlap.GetParent();
+            for (var depth = 0; parent is not null && depth < 5; depth++, parent = parent.GetParent())
+                Console.WriteLine($"overlapParentType={parent.ControlType}; overlapParentClass={parent.ClassName}; overlapParentBounds={parent.BoundingRectangle}");
+        }
+    }
+    catch (Exception error)
+    {
+        Console.WriteLine($"overlapProbeError={error.GetType().Name}; hresult={unchecked((uint)error.HResult):X8}");
+    }
+    try
+    {
+        var bounds = button.BoundingRectangle;
+        var hit = System.Windows.Automation.AutomationElement.FromPoint(new System.Windows.Point(
+            bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2));
+        Console.WriteLine($"legacyCenterHit={(hit is null ? "none" : "available")}");
+    }
+    catch (Exception error)
+    {
+        Console.WriteLine($"legacyCenterHitError={error.GetType().Name}; hresult={unchecked((uint)error.HResult):X8}");
+    }
+    var area = window.BoundingRectangle;
+    foreach (var (label, point) in new[] {
+        ("desktop", new Point(0, 0)),
+        ("window-title", new Point(area.Left + area.Width / 2, area.Top + 20)),
+        ("window-body", new Point(area.Left + area.Width / 2, area.Top + area.Height / 2)) })
+    {
+        try { Console.WriteLine($"{label}Hit={(automation.FromPoint(point) is null ? "none" : "available")}"); }
+        catch (Exception error) { Console.WriteLine($"{label}HitError={error.GetType().Name}; hresult={unchecked((uint)error.HResult):X8}"); }
+    }
+    return;
+}
 
 if (args.Length == 5 && args[0] == "--invite-dry-run")
 {
@@ -112,6 +265,9 @@ var clickError = new UnauthorizedAccessException();
 clickError.Data["group-click-step"] = "hit-test";
 if (!Equals(clickFailureStep.Invoke(null, [clickError]), "hit-test"))
     throw new InvalidOperationException("Group click failure step mismatch.");
+clickError.Data["group-click-step"] = "tree-verification";
+if (!Equals(clickFailureStep.Invoke(null, [clickError]), "tree-verification"))
+    throw new InvalidOperationException("Group tree verification failure must be identifiable.");
 clickError.Data["group-click-step"] = "private data";
 if (!Equals(clickFailureStep.Invoke(null, [clickError]), "other"))
     throw new InvalidOperationException("Group click failure step must not expose unrecognized data.");

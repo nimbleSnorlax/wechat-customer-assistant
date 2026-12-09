@@ -1182,7 +1182,7 @@ internal static class GroupWorker
             {
                 actionStarted = true;
                 trace?.Invoke("creation-confirm-started");
-            });
+            }, trace);
             if (!create.Success)
             {
                 trace?.Invoke("creation-failed-" + GroupCreationFailure(create.Error));
@@ -1304,7 +1304,7 @@ internal static class GroupWorker
     {
         var step = error.Data["group-click-step"] as string;
         return step is "input-check" or "button-bounds" or "window-bounds" or "button-state"
-            or "hit-test" or "hit-parent" or "mouse-click" ? step : "other";
+            or "hit-test" or "hit-parent" or "tree-verification" or "mouse-click" ? step : "other";
     }
 
     internal static string SafeGroupDiagnostic(Exception error, string key)

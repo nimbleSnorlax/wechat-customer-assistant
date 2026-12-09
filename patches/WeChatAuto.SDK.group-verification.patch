@@ -1,0 +1,258 @@
+--- a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+@@ -33,6 +33,7 @@
+ using System.Reflection.PortableExecutable;
+ using System.Windows.Controls;
+ using System.Windows.Documents;
++using System.Runtime.InteropServices;
+ 
+ namespace WeChatAuto.Components
+ {
+@@ -41,6 +42,114 @@
+     /// </summary>
+     public class OwnerGroup : Group
+     {
++        [DllImport("user32.dll")]
++        private static extern IntPtr WindowFromPoint(System.Drawing.Point point);
++        [DllImport("user32.dll")]
++        private static extern IntPtr GetAncestor(IntPtr window, uint flags);
++        [DllImport("user32.dll")]
++        private static extern IntPtr GetForegroundWindow();
++        [DllImport("user32.dll")]
++        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
++
++        private static string WindowRelation(IntPtr window, IntPtr wechatWindow)
++        {
++            if (window == IntPtr.Zero) return "none";
++            if (wechatWindow == IntPtr.Zero) return "unknown";
++            var root = GetAncestor(window, 2);
++            var wechatRoot = GetAncestor(wechatWindow, 2);
++            if (root == IntPtr.Zero || wechatRoot == IntPtr.Zero) return "unknown";
++            if (root == wechatRoot) return "same-window";
++            if (GetWindowThreadProcessId(window, out var owner) == 0 ||
++                GetWindowThreadProcessId(wechatWindow, out var wechatOwner) == 0) return "unknown";
++            return owner == wechatOwner ? "same-process" : "other-process";
++        }
++
++        internal static bool VerifyChatInfoPoint(AutomationElement window, AutomationElement button, System.Drawing.Point point) =>
++            VerifyGroupButtonPoint(window, button, point, false);
++
++        internal static bool VerifyMemberAddPoint(AutomationElement window, AutomationElement button, System.Drawing.Point point) =>
++            VerifyGroupButtonPoint(window, button, point, true);
++
++        private static bool VerifyGroupButtonPoint(AutomationElement window, AutomationElement button, System.Drawing.Point point, bool member)
++        {
++            try
++            {
++                var id = member ? "single_chat_member_add" :
++                    "content_view.top_content_view.title_h_view.right_v_view.right_content_h_view.right_content_v_view.right_ui_.more_button";
++                var handle = window.Properties.NativeWindowHandle.ValueOrDefault;
++                if (handle == IntPtr.Zero || WindowRelation(GetForegroundWindow(), handle) != "same-window" ||
++                    WindowRelation(WindowFromPoint(point), handle) != "same-window") return false;
++                var matches = window.FindAllDescendants(cf => cf.ByControlType(ControlType.Button).And(cf.ByAutomationId(id)));
++                if (matches.Length != 1 || !matches[0].Equals(button) || !button.IsEnabled ||
++                    button.Properties.IsOffscreen.ValueOrDefault || !button.BoundingRectangle.Contains(point) ||
++                    !window.BoundingRectangle.Contains(point)) return false;
++                // An active child dialog can change focus or input routing even when it
++                // does not geometrically cover the target.
++                if (window.FindAllDescendants(cf => cf.ByControlType(ControlType.Window))
++                    .Any(dialog => !dialog.Properties.IsOffscreen.ValueOrDefault)) return false;
++
++                bool IsAncestor(AutomationElement ancestor, AutomationElement node)
++                {
++                    for (var depth = 0; node != null && depth < 40; depth++, node = node.GetParent())
++                        if (ancestor.Equals(node)) return true;
++                    return false;
++                }
++
++                var targetAncestor = button;
++                var targetReachedRoot = false;
++                for (var depth = 0; targetAncestor != null && depth < 40; depth++, targetAncestor = targetAncestor.GetParent())
++                {
++                    if (targetAncestor.Properties.IsOffscreen.ValueOrDefault ||
++                        !targetAncestor.BoundingRectangle.Contains(point)) return false;
++                    if (targetAncestor.Equals(window)) { targetReachedRoot = true; break; }
++                }
++                if (!targetReachedRoot) return false;
++
++                AutomationElement background = null;
++                if (member)
++                {
++                    if (button.ClassName != "mmui::ChatMemberActionView") return false;
++                    var panes = window.FindAllDescendants(cf => cf.ByAutomationId("single_chat_info_view"));
++                    var pages = window.FindAllDescendants(cf => cf.ByAutomationId("chat_message_page"));
++                    if (panes.Length != 1 || pages.Length != 1 || !IsAncestor(panes[0], button) ||
++                        !IsAncestor(pages[0], panes[0]) || panes[0].Properties.IsOffscreen.ValueOrDefault ||
++                        !panes[0].BoundingRectangle.Contains(point)) return false;
++                    // In this known WeChat layout the info pane is the last page layer.
++                    // The preceding message splitter is behind it even though its UIA rectangle
++                    // covers the pane. Unknown layouts or additional page layers fail closed.
++                    var layers = pages[0].FindAllChildren();
++                    if (layers.Length != 3 || layers[0].ClassName != "mmui::ChatTitleBarMasterView" ||
++                        layers[1].ClassName != "mmui::XSplitterView" || layers[2].ClassName != "mmui::XView" ||
++                        !IsAncestor(layers[2], panes[0])) return false;
++                    background = layers[1];
++                }
++
++                foreach (var element in window.FindAllDescendants())
++                {
++                    if (element.Properties.IsOffscreen.ValueOrDefault || !element.BoundingRectangle.Contains(point) ||
++                        IsAncestor(element, button) || IsAncestor(button, element)) continue;
++                    if (background != null && IsAncestor(background, element)) continue;
++                    // WeChat exposes its full-window renderer beside the actual accessible tree.
++                    if (element.ControlType == ControlType.Pane && element.ClassName == "MMUIRenderSubWindowHW" &&
++                        element.GetParent()?.Equals(window) == true) continue;
++                    var clipped = element.BoundingRectangle;
++                    var ancestor = element.GetParent();
++                    var reachedRoot = false;
++                    for (var depth = 0; ancestor != null && depth < 40; depth++, ancestor = ancestor.GetParent())
++                    {
++                        clipped = System.Drawing.Rectangle.Intersect(clipped, ancestor.BoundingRectangle);
++                        if (ancestor.Equals(window)) { reachedRoot = true; break; }
++                    }
++                    if (!reachedRoot || clipped.Contains(point)) return false;
++                }
++                // Re-read the target and frontmost window after walking the tree.
++                return button.IsEnabled && !button.Properties.IsOffscreen.ValueOrDefault &&
++                    button.BoundingRectangle.Contains(point) && window.BoundingRectangle.Contains(point) &&
++                    WindowRelation(GetForegroundWindow(), handle) == "same-window" &&
++                    WindowRelation(WindowFromPoint(point), handle) == "same-window";
++            }
++            catch { return false; }
++        }
+         private readonly AutoLogger<OwnerGroup> _Logger;
+ 
+         internal OwnerGroup(WeChatClient client, UIThreadInvoker uiThreadInvoker, IServiceProvider serviceProvider) :
+@@ -289,20 +398,21 @@
+         /// <param name="firstWho">首个成员名称，必须是好友，不能是群聊名称，用来创建群聊定位,可以为空，如果为空，则以当前聊天的好友为基准创建群聊</param>
+         /// <param name="memberName">成员名称,成员数量要大于0</param>
+         /// <param name="beforeConfirmation">在提交建群确认前调用，用于记录结果是否可能不确定。</param>
++        /// <param name="progress">接收不包含联系人信息的建群步骤记录。</param>
+         /// <returns>是否创建成功,如果创建失败，则显示原因,具体请参考<see cref="Result"/></returns>
+-        public async Task<Result> CreateOwnerChatGroup(string groupName, string firstWho, string[] memberName, Action beforeConfirmation = null)
+-        {
+-            return await WeChatInvoker.Call(CreateOwnerChatGroupCore, groupName, firstWho, memberName, beforeConfirmation);
+-        }
+-
+-        private Result CreateOwnerChatGroupCore(UIA3Automation automation, string groupName, string firstWho, string[] memberName, Action beforeConfirmation)
++        public async Task<Result> CreateOwnerChatGroup(string groupName, string firstWho, string[] memberName, Action beforeConfirmation = null, Action<string> progress = null)
++        {
++            return await WeChatInvoker.Call(automation => CreateOwnerChatGroupCore(automation, groupName, firstWho, memberName, beforeConfirmation, progress));
++        }
++
++        private Result CreateOwnerChatGroupCore(UIA3Automation automation, string groupName, string firstWho, string[] memberName, Action beforeConfirmation, Action<string> progress)
+         {
+             if (memberName == null || memberName.Count() < 1)
+                 return Result.Fail("memberName参数不能为空并且count()要大于0");
+             (bool flowControl, Result value) = _ValidTitle(automation, firstWho);
+             if (!flowControl) return value;
+             RandomWait.Wait(300, 1000);
+-            Result result = __ClickAddGroupButton(automation, firstWho);
++            Result result = __ClickAddGroupButton(automation, firstWho, progress);
+             if (!result.Success) return result;
+             result = _FindMemberAndClick(memberName);
+             if (!result.Success) return result;
+@@ -430,7 +540,7 @@
+             return Result.Fail("加好友入群时发生错误！");
+         }
+ 
+-        private Result __ClickAddGroupButton(UIA3Automation automation, string firstWho)
++        private Result __ClickAddGroupButton(UIA3Automation automation, string firstWho, Action<string> progress)
+         {
+             AutomationElement FindVisibleAdd() => _Client.MainWindow.FindFirstDescendant(cf =>
+                 cf.ByControlType(ControlType.Button).And(cf.ByAutomationId("single_chat_member_add"))
+@@ -438,25 +548,75 @@
+                 && button.IsEnabled && !button.Properties.IsOffscreen.ValueOrDefault ? button : null;
+             void ClickVisibleButton(AutomationElement button, string stage)
+             {
+-                SupperMouseKey.CheckDesktopInput();
+-                var bounds = button.BoundingRectangle;
+-                var mainBounds = _Client.MainWindow.BoundingRectangle;
+-                var point = bounds.Center();
+-                if (!button.IsEnabled || button.Properties.IsOffscreen.ValueOrDefault ||
+-                    bounds.Width < 2 || bounds.Height < 2 || !mainBounds.Contains(point))
+-                    throw new InvalidOperationException($"建群{stage}：按钮不可见或位置不在微信窗口内。");
+-                // UIA's GetClickablePoint can fail on Qt controls even when their bounds
+-                // are valid. Only click the center when hit testing identifies this control
+-                // or a descendant, so a covering window cannot receive the click.
+-                var hit = automation.FromPoint(point);
+-                var matched = false;
+-                for (var depth = 0; hit != null && depth < 20; depth++, hit = hit.GetParent())
+-                {
+-                    if (hit.Equals(button)) { matched = true; break; }
+-                }
+-                if (!matched)
+-                    throw new InvalidOperationException($"建群{stage}：按钮被遮挡或无法确认点击位置。");
+-                SupperMouseKey.LeftClick(point);
++                var step = "input-check";
++                System.Drawing.Point? point = null;
++                try
++                {
++                    SupperMouseKey.CheckDesktopInput();
++                    step = "button-bounds";
++                    var bounds = button.BoundingRectangle;
++                    step = "window-bounds";
++                    var mainBounds = _Client.MainWindow.BoundingRectangle;
++                    point = bounds.Center();
++                    step = "button-state";
++                    if (!button.IsEnabled || button.Properties.IsOffscreen.ValueOrDefault ||
++                        bounds.Width < 2 || bounds.Height < 2 || !mainBounds.Contains(point.Value))
++                        throw new InvalidOperationException($"建群{stage}：按钮不可见或位置不在微信窗口内。");
++                    // Only click when hit testing identifies the control or a descendant.
++                    step = "hit-test";
++                    var matched = false;
++                    var fallback = false;
++                    try
++                    {
++                        var hit = automation.FromPoint(point.Value);
++                        step = "hit-parent";
++                        for (var depth = 0; hit != null && depth < 20; depth++, hit = hit.GetParent())
++                        {
++                            if (hit.Equals(button)) { matched = true; break; }
++                        }
++                    }
++                    catch (UnauthorizedAccessException) when (stage == "重试打开聊天信息" || stage == "重试打开联系人选择")
++                    {
++                        step = "tree-verification";
++                        fallback = matched = stage == "重试打开聊天信息"
++                            ? VerifyChatInfoPoint(_Client.MainWindow, button, point.Value)
++                            : VerifyMemberAddPoint(_Client.MainWindow, button, point.Value);
++                    }
++                    if (!matched)
++                        throw new InvalidOperationException($"建群{stage}：按钮被遮挡或无法确认点击位置。");
++                    SupperMouseKey.CheckDesktopInput();
++                    if (fallback && !(stage == "重试打开聊天信息"
++                        ? VerifyChatInfoPoint(_Client.MainWindow, button, point.Value)
++                        : VerifyMemberAddPoint(_Client.MainWindow, button, point.Value)))
++                        throw new InvalidOperationException($"建群{stage}：按钮被遮挡或无法确认点击位置。");
++                    if (fallback) SupperMouseKey.CheckDesktopInput();
++                    step = "mouse-click";
++                    SupperMouseKey.LeftClick(point.Value);
++                    if (fallback) progress?.Invoke(stage == "重试打开聊天信息"
++                        ? "chat-info-verified-fallback" : "member-picker-verified-fallback");
++                }
++                catch (Exception error)
++                {
++                    error.Data["group-click-step"] = step;
++                    error.Data["group-click-action"] = stage switch
++                    {
++                        "打开聊天信息" => "chat-info",
++                        "重试打开聊天信息" => "chat-info-retry",
++                        "打开联系人选择" => "member-picker",
++                        "重试打开联系人选择" => "member-picker-retry",
++                        _ => "other"
++                    };
++                    // Read-only diagnostics: preserve the original failure and never click on denial.
++                    try
++                    {
++                        var main = _Client.MainWindow.Properties.NativeWindowHandle.ValueOrDefault;
++                        error.Data["group-foreground-window"] = WindowRelation(GetForegroundWindow(), main);
++                        if (point.HasValue)
++                            error.Data["group-point-window"] = WindowRelation(WindowFromPoint(point.Value), main);
++                    }
++                    catch { /* Diagnostics must not replace the original exception. */ }
++                    throw;
++                }
+             }
+             void Activate(AutomationElement button, string stage)
+             {
