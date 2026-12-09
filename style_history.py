@@ -28,6 +28,7 @@ from wechat_cli.core.messages import (
     _load_name2id_maps,
     _load_search_contexts_from_db,
     decompress_content,
+    format_msg_type,
     resolve_chat_context,
 )
 
@@ -660,6 +661,215 @@ def recent_reply_turns(connection, table, senders, owner, chat, limit):
     return turns
 
 
+def scoped_background_sessions(contacts, sessions, targets, test_name=""):
+    """Read session summaries only after resolving explicitly configured contacts."""
+    direct, aliases = set(), set()
+    for item in targets:
+        identifier = item.get("id", "") if isinstance(item, dict) else ""
+        match = re.fullmatch(r"uia:([A-Za-z0-9_-]{1,60}):([A-Za-z0-9_-]{1,60})", identifier)
+        if match:
+            aliases.add(match[2].casefold())
+        elif isinstance(identifier, str) and identifier:
+            direct.add(identifier)
+    resolved = set(direct)
+    # Only retrieve contact rows matching configured aliases, IDs, or the explicit setup target.
+    matches = {}
+    for alias in aliases:
+        rows = contacts.execute("SELECT username FROM contact WHERE alias = ? COLLATE NOCASE OR "
+                                "username = ? COLLATE NOCASE", (alias, alias)).fetchall()
+        names = {row[0] for row in rows if isinstance(row[0], str)}
+        if len(names) == 1:
+            matches[alias] = next(iter(names))
+    resolved.update(matches.values())
+    if isinstance(test_name, str) and test_name.strip():
+        names = {row[0] for row in contacts.execute(
+            "SELECT username FROM contact WHERE remark = ? COLLATE NOCASE OR nick_name = ? COLLATE NOCASE",
+            (test_name.strip(), test_name.strip())) if isinstance(row[0], str)}
+        if len(names) == 1:
+            resolved.update(names)
+    resolved = {name for name in resolved if "@chatroom" not in name and not name.startswith("gh_")
+                and name not in SYSTEM_CONTACTS}
+    result = []
+    # Chunk large configured lists below SQLite's parameter limit.
+    names = sorted(resolved)
+    for start in range(0, len(names), 400):
+        chunk = names[start:start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = sessions.execute("SELECT username, summary, last_timestamp, last_msg_type FROM SessionTable "
+                                f"WHERE username IN ({placeholders}) AND last_timestamp > 0", chunk)
+        for username, summary, stamp, msg_type in rows:
+            if isinstance(summary, bytes):
+                summary = decompress_content(summary, 4) or ""
+            if isinstance(summary, str) and ":\n" in summary:
+                summary = summary.split(":\n", 1)[1]
+            result.append({"username": username, "is_group": False, "timestamp": stamp,
+                           "last_message": str(summary or ""), "msg_type": format_msg_type(msg_type)})
+    return sorted(result, key=lambda row: row["timestamp"], reverse=True)
+
+
+def read_scoped_background_sessions(config_path, selection):
+    app = AppContext(config_path)
+    read_source_identity(app, selection["owner"])
+    session_path = app.cache.get("session/session.db")
+    if not session_path:
+        raise ValueError("WeChat session database unavailable")
+    with contact_snapshot(app) as contacts, closing(sqlite3.connect(Path(session_path).resolve().as_uri() + "?mode=ro", uri=True)) as sessions:
+        return scoped_background_sessions(contacts, sessions, selection.get("targets", []), selection.get("testName", ""))
+
+
+def matching_private_groups(connection, owner, customer, adviser):
+    """Find groups containing the three verified accounts without reading group chats."""
+    people = []
+    for identifier in (owner, customer, adviser):
+        if not isinstance(identifier, str) or not identifier or identifier.endswith("@chatroom"):
+            return {"status": "unavailable"}
+        match = re.fullmatch(r"uia:([A-Za-z0-9_-]{1,60}):([A-Za-z0-9_-]{1,60})", identifier)
+        lookup = match[2] if match else identifier
+        rows = connection.execute("SELECT DISTINCT id FROM contact WHERE username = ? COLLATE NOCASE "
+                                  "OR alias = ? COLLATE NOCASE", (lookup, lookup)).fetchall()
+        if len(rows) != 1:
+            return {"status": "unavailable"}
+        people.append(rows[0][0])
+    if len(set(people)) != 3:
+        return {"status": "unavailable"}
+    rows = connection.execute(
+        "SELECT g.username, COALESCE(NULLIF(g.remark,''), NULLIF(g.nick_name,''), g.username), COUNT(DISTINCT m.member_id) "
+        "FROM contact g JOIN chat_room r ON r.username=g.username "
+        "JOIN chatroom_member m ON m.room_id=g.id "
+        "WHERE g.username LIKE '%@chatroom' AND g.delete_flag=0 "
+        "GROUP BY g.id HAVING COUNT(DISTINCT CASE WHEN m.member_id IN (?,?,?) THEN m.member_id END)=3 LIMIT 2", people
+    ).fetchall()
+    if not rows:
+        # The local database may not yet contain a newly created group.
+        return {"status": "not-found"}
+    if len(rows) != 1:
+        return {"status": "ambiguous"}
+    # Members alone do not prove this is the group from a particular creation attempt.
+    return {"status": "candidate", "groupId": rows[0][0], "groupName": rows[0][1], "memberCount": rows[0][2]}
+
+
+def read_matching_private_groups(config_path, selection):
+    app = AppContext(config_path)
+    with contact_snapshot(app) as connection:
+        source = source_identity(app, connection)
+        if source["profile"] != selection["owner"]:
+            raise ContactDirectoryError("本机只读资料与当前微信账号不一致。")
+        return matching_private_groups(connection, source["profile"], selection["customer"], selection["adviser"])
+
+
+def recorded_group_identity(connection, owner, customer, adviser, receipt, group_name, state, baseline):
+    """Find a possible new group for a completed creation; cached data is not proof."""
+    if (state != "completed" or not isinstance(baseline, list)
+            or any(not isinstance(item, str) or not item.endswith("@chatroom") for item in baseline)
+            or not isinstance(receipt, str) or not re.fullmatch(r"[a-f0-9]{32}", receipt)
+            or not isinstance(group_name, str) or not group_name.strip()):
+        return {"status": "unavailable"}
+    identities = []
+    for identifier in (owner, customer, adviser):
+        if not isinstance(identifier, str) or not identifier:
+            return {"status": "unavailable"}
+        native = re.fullmatch(r"uia:([A-Za-z0-9_-]{1,60}):([A-Za-z0-9_-]{1,60})", identifier)
+        key = native[2] if native else identifier
+        rows = connection.execute("SELECT DISTINCT id FROM contact WHERE username=? COLLATE NOCASE "
+                                  "OR alias=? COLLATE NOCASE", (key, key)).fetchall()
+        if len(rows) != 1:
+            return {"status": "unavailable"}
+        identities.append(rows[0][0])
+    if len(set(identities)) != 3:
+        return {"status": "unavailable"}
+    candidates = connection.execute(
+        "SELECT g.username FROM contact g JOIN chat_room r ON r.username=g.username "
+        "JOIN chatroom_member m ON m.room_id=g.id "
+        "WHERE g.delete_flag=0 AND g.username LIKE '%@chatroom' AND (g.remark=? OR g.nick_name=?) "
+        "GROUP BY g.id HAVING COUNT(DISTINCT CASE WHEN m.member_id IN (?,?,?) THEN m.member_id END)=3 LIMIT 20001",
+        (group_name, group_name, *identities)).fetchall()
+    if len(candidates) > 20000:
+        return {"status": "unavailable"}
+    fresh = [row[0] for row in candidates if row[0] not in baseline]
+    if len(fresh) > 1:
+        return {"status": "ambiguous"}
+    if not fresh:
+        return {"status": "preexisting" if candidates else "unavailable"}
+    # A cache can be delayed; this is evidence for local verification, not definitive proof.
+    return {"status": "candidate", "groupId": fresh[0]}
+
+
+def recorded_group_exists(connection, group_id, owner=None, customer=None, adviser=None, invite_check=False):
+    """Check the saved ID without opening a conversation or inferring by name."""
+    if not isinstance(group_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", group_id):
+        return {"status": "unavailable"}
+    row = connection.execute("SELECT 1 FROM contact WHERE username=? AND delete_flag=0 LIMIT 1", (group_id,)).fetchone()
+    # An absent row is not proof the group was deleted: local snapshots may be stale.
+    if not row:
+        return {"status": "not-found"}
+    if owner is None and customer is None and adviser is None:
+        return {"status": "present"}
+    identities = []
+    for identifier in (owner, customer, adviser):
+        if not isinstance(identifier, str) or not identifier:
+            return {"status": "unavailable"}
+        native = re.fullmatch(r"uia:([A-Za-z0-9_-]{1,60}):([A-Za-z0-9_-]{1,60})", identifier)
+        key = native[2] if native else identifier
+        matches = connection.execute("SELECT DISTINCT id FROM contact WHERE username=? COLLATE NOCASE "
+                                     "OR alias=? COLLATE NOCASE", (key, key)).fetchall()
+        if len(matches) != 1:
+            return {"status": "unavailable"}
+        identities.append(matches[0][0])
+    if len(set(identities)) != 3:
+        return {"status": "unavailable"}
+    room = connection.execute("SELECT 1 FROM chat_room WHERE username=? LIMIT 1", (group_id,)).fetchone()
+    if not room:
+        return {"status": "unavailable"}
+    rows = connection.execute(
+        "SELECT DISTINCT m.member_id FROM contact g JOIN chatroom_member m ON m.room_id=g.id "
+        "WHERE g.username=? AND g.delete_flag=0 AND m.member_id IN (?,?,?)",
+        (group_id, *identities)).fetchall()
+    present = {row[0] for row in rows}
+    members = dict(zip(("owner", "customer", "adviser"), (identity in present for identity in identities)))
+    result = {"status": "present", "membersVerified": all(members.values()), "members": members}
+    if invite_check:
+        group = connection.execute("SELECT remark,nick_name FROM contact WHERE username=? AND delete_flag=0",
+                                   (group_id,)).fetchone()
+        name = (group[0] or group[1] or "").strip() if group else ""
+        customer_row = connection.execute("SELECT remark,nick_name,alias FROM contact WHERE id=?", (identities[1],)).fetchone()
+        customer_name = (customer_row[0] or customer_row[1] or "").strip() if customer_row else ""
+        customer_alias = (customer_row[2] or "").strip() if customer_row else ""
+        group_count = connection.execute(
+            "SELECT count(*) FROM contact WHERE delete_flag=0 AND username LIKE '%@chatroom' "
+            "AND CASE WHEN COALESCE(remark,'')!='' THEN remark ELSE nick_name END=?", (name,)).fetchone()[0]
+        alias_count = connection.execute(
+            "SELECT count(*) FROM contact WHERE delete_flag=0 AND alias=? COLLATE NOCASE", (customer_alias,)).fetchone()[0]
+        result.update(groupName=name, groupNameUnique=bool(name and group_count == 1), customerName=customer_name, customerAlias=customer_alias,
+                      inviteSafe=bool(name and customer_name and customer_alias and group_count == 1 and alias_count == 1
+                                      and members["owner"] and members["adviser"] and not members["customer"]))
+    return result
+
+
+def read_group_identity_data(config_path, selection):
+    app = AppContext(config_path)
+    with contact_snapshot(app) as connection:
+        source = source_identity(app, connection)
+        if source["profile"] != selection["owner"]:
+            raise ContactDirectoryError("本机只读资料与当前微信账号不一致。")
+        if selection["mode"] == "group-identity":
+            return recorded_group_identity(connection, source["profile"], selection["customer"], selection["adviser"],
+                                           selection["receipt"], selection["groupName"], "completed", selection["baseline"])
+        if selection["mode"] == "group-id-check":
+            return recorded_group_exists(connection, selection.get("groupId"), selection.get("owner"),
+                                         selection.get("customer"), selection.get("adviser"),
+                                         selection.get("inviteCheck") is True) if (
+                selection.get("customer") or selection.get("adviser")) else recorded_group_exists(connection, selection.get("groupId"))
+        path = app.cache.get("session/session.db")
+        if not path:
+            return {"status": "unavailable"}
+        ids = {row[0] for row in connection.execute("SELECT username FROM contact WHERE username LIKE '%@chatroom'")}
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as sessions:
+            ids.update(row[0] for row in sessions.execute("SELECT username FROM SessionTable WHERE username LIKE '%@chatroom'"))
+        if len(ids) > 20000 or any(not isinstance(item, str) or not item.endswith("@chatroom") for item in ids):
+            return {"status": "unavailable"}
+        return {"status": "ready", "groupIds": sorted(ids)}
+
+
 def latest_incoming_text(config_path, chats, expected_owner, context_chats=(), context_limit=DEFAULT_REPLY_CONTEXT):
     app = AppContext(config_path)
     owner = read_source_identity(app, expected_owner)["profile"]
@@ -806,6 +1016,12 @@ if __name__ == "__main__":
         elif selection.get("mode") == "background":
             result = latest_incoming_text(sys.argv[1], selection["chats"], selection["owner"],
                                           selection.get("contextChats", []), selection.get("contextLimit", DEFAULT_REPLY_CONTEXT))
+        elif selection.get("mode") == "background-sessions":
+            result = read_scoped_background_sessions(sys.argv[1], selection)
+        elif selection.get("mode") == "group-existing":
+            result = read_matching_private_groups(sys.argv[1], selection)
+        elif selection.get("mode") in {"group-snapshot", "group-identity", "group-id-check"}:
+            result = read_group_identity_data(sys.argv[1], selection)
         elif selection.get("mode") == "learning":
             result = history_page(sys.argv[1], selection)
         elif selection.get("mode") == "tags":

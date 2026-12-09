@@ -42,8 +42,10 @@ internal static class GroupWorker
     private sealed record ReplyPlan(string Id, string Text);
     private sealed record ReplyDecision(ReplyPlan? Plan, bool Retry = false);
     private sealed record HoldDecision(string? Text);
-    private sealed record Plan(string Id, string GroupName, string Welcome, string AdviserId);
+    private sealed record Plan(string Id, string GroupName, string Welcome, string AdviserId,
+        string? Mode = null, string? GroupId = null);
     private sealed record Decision(Plan? Plan);
+    private sealed record InviteResult(bool Confirmed);
     internal sealed record GroupProgress(string State, string[]? Members = null, string? GroupName = null);
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
     private const int ContextMessages = 4;
@@ -892,6 +894,11 @@ internal static class GroupWorker
             await Result(api, plan, "cancelled");
             return true;
         }
+        if (plan.Mode == "reinvite" && !string.IsNullOrWhiteSpace(plan.GroupId))
+        {
+            await ReinviteRecordedGroup(api, client, config, incoming, target, adviser, plan, stopping, TraceGroup);
+            return false; // The customer's message still needs its normal reply.
+        }
         var creationAttempted = false;
         var creationGranted = false;
         var interrupted = false;
@@ -941,6 +948,176 @@ internal static class GroupWorker
         return true;
     }
 
+    private static async Task ReinviteRecordedGroup(HttpClient api, WeChatClient client, Config config,
+        Candidate incoming, Contact customer, Contact adviser, Plan plan, CancellationToken stopping, Action<string> trace)
+    {
+        var reserved = false;
+        var actionStarted = false;
+        var listenerPaused = false;
+        var phase = "prepare";
+        object Payload(string state) => new { plan.Id, plan.GroupId, incoming.CustomerId, incoming.EventId,
+                                               config.Revision, state };
+        async Task<bool> ConfirmInvitation(CancellationToken token)
+        {
+            for (var i = 0; i < 8; i++)
+            {
+                using var response = await SendJson(api, "invite-result", Payload("check"), token);
+                response.EnsureSuccessStatusCode();
+                if ((await response.Content.ReadFromJsonAsync<InviteResult>(cancellationToken: token))?.Confirmed == true)
+                {
+                    trace("reinvite-confirmed");
+                    return true;
+                }
+                if (i < 7) await Task.Delay(2000, token);
+            }
+            return false;
+        }
+        async Task SendReinviteWelcome(CancellationToken token)
+        {
+            var claimed = false;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(plan.Welcome) || !await StillCurrent(api, config.Revision, token, finishing: "group"))
+                    throw new InvalidOperationException("The group welcome is unavailable or the configuration changed.");
+                trace("reinvite-welcome-open-started");
+                if (await client.GetOnlyTitle() != plan.GroupName && !await client.Conversations.Search(plan.GroupName))
+                    throw new InvalidOperationException("The recorded group could not be opened for the welcome.");
+                var title = await client.GetTitle();
+                if (title.HeaderType != ChatType.群聊 || title.Title != plan.GroupName)
+                    throw new InvalidOperationException("The welcome group could not be verified.");
+                var before = CountVisibleGroupText(client, plan.Welcome);
+                using (var response = await SendJson(api, "invite-welcome-start", Payload("start"), token))
+                {
+                    response.EnsureSuccessStatusCode();
+                    claimed = (await response.Content.ReadFromJsonAsync<FocusDecision>(cancellationToken: token))?.Allowed == true;
+                }
+                if (!claimed) throw new InvalidOperationException("The welcome was not authorized.");
+                trace("reinvite-welcome-started");
+                if (!await StillCurrent(api, config.Revision, token, finishing: "group") ||
+                    !await client.SendToActiveGroup(plan.GroupName, plan.Welcome))
+                    throw new InvalidOperationException("The group welcome was not sent.");
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (DateTime.UtcNow < deadline && await client.GetOnlyTitle() == plan.GroupName)
+                {
+                    if (CountVisibleGroupText(client, plan.Welcome) > before)
+                    {
+                        using var sent = await SendJson(api, "invite-welcome-result", Payload("sent"), token);
+                        sent.EnsureSuccessStatusCode();
+                        trace("reinvite-welcome-confirmed");
+                        return;
+                    }
+                    await Task.Delay(200, token);
+                }
+                throw new InvalidOperationException("The group welcome could not be confirmed.");
+            }
+            catch (Exception error)
+            {
+                trace("reinvite-welcome-failed");
+                TraceWorkerError("group-welcome-unconfirmed", error);
+                if (claimed)
+                {
+                    try { using var result = await SendJson(api, "invite-welcome-result", Payload("uncertain"), CancellationToken.None); }
+                    catch { }
+                }
+            }
+        }
+        try
+        {
+            await client.PauseMessageListener();
+            listenerPaused = true;
+            phase = "message-check";
+            if (!await StillCurrent(api, config.Revision, stopping) ||
+                !await IsLatestIncoming(api, client, customer, incoming, stopping))
+                throw new OperationCanceledException("The customer message changed before the invitation.");
+            trace("reinvite-open-started");
+            phase = "open-group";
+            if (!await client.Conversations.Search(plan.GroupName))
+                throw new InvalidOperationException("The recorded group could not be opened.");
+            var title = await client.GetTitle();
+            if (title.HeaderType != ChatType.群聊 || title.Title != plan.GroupName)
+                throw new InvalidOperationException("The recorded group name could not be verified.");
+            trace("reinvite-members-check-started");
+            phase = "members-check";
+            var members = await client.OwnerGroup.GetVisibleRecordedGroupMembers(plan.GroupName);
+            if (members.Count(name => name == client.NickName) != 1 ||
+                members.Count(name => name == adviser.Name) != 1 ||
+                members.Any(name => name == customer.Name) ||
+                await client.GetOnlyTitle() != plan.GroupName)
+                throw new InvalidOperationException("The recorded group's current members could not be verified.");
+            trace("reinvite-members-verified");
+            phase = "reserve";
+            using (var response = await SendJson(api, "invite-start", Payload("start"), stopping))
+            {
+                response.EnsureSuccessStatusCode();
+                reserved = (await response.Content.ReadFromJsonAsync<FocusDecision>(cancellationToken: stopping))?.Allowed == true;
+            }
+            if (!reserved) throw new OperationCanceledException("The invitation was no longer authorized.");
+            if (!await StillCurrent(api, config.Revision, stopping, finishing: "group") ||
+                await client.GetOnlyTitle() != plan.GroupName)
+                throw new OperationCanceledException("The recorded group changed before the invitation.");
+            SupperMouseKey.CheckDesktopInput();
+            trace("reinvite-action-started");
+            phase = "select-member";
+            var added = await client.OwnerGroup.AddVerifiedMemberByAlias(plan.GroupName, customer.Alias, customer.Name,
+                () => { actionStarted = true; phase = "submit-invitation"; trace("reinvite-confirmation-started"); });
+            if (!added.Success)
+            {
+                trace("reinvite-sdk-" + GroupInvitationFailure(added.Error));
+                throw new InvalidOperationException("The invitation could not be confirmed.");
+            }
+            trace("reinvite-action-finished");
+            phase = "confirm-members";
+            if (await ConfirmInvitation(stopping)) { await SendReinviteWelcome(stopping); return; }
+            trace("reinvite-unconfirmed");
+        }
+        catch (Exception error)
+        {
+            trace("reinvite-failed");
+            trace("reinvite-failed-" + phase);
+            TraceWorkerError("group-delivery-unconfirmed", error);
+            // The invitation may have succeeded even when a later UI cleanup failed.
+            // Reconcile against the stored group ID before recording an uncertain result.
+            if (actionStarted && !stopping.IsCancellationRequested)
+            {
+                try
+                {
+                    trace("reinvite-reconcile-started");
+                    if (await ConfirmInvitation(stopping)) { await SendReinviteWelcome(stopping); return; }
+                    trace("reinvite-reconcile-unconfirmed");
+                }
+                catch (Exception reconcileError)
+                {
+                    trace("reinvite-reconcile-failed");
+                    TraceWorkerError("group-reconcile-unconfirmed", reconcileError);
+                }
+            }
+            try { using var result = await SendJson(api, "invite-result", Payload(actionStarted ? "uncertain" : "notStarted"), CancellationToken.None); }
+            catch { /* An unresolved reservation prevents a repeat after interruption. */ }
+        }
+        finally
+        {
+            if (listenerPaused) await client.ResumeMessageListener();
+        }
+    }
+
+    internal static string GroupInvitationFailure(string? error) => error switch
+    {
+        "Missing group or member identity." => "missing-identity",
+        "The active group does not match." => "group-mismatch",
+        "Could not open group details." => "group-details-unavailable",
+        "Could not locate the member grid." => "member-grid-unavailable",
+        "The member grid layout could not be verified." => "member-grid-layout",
+        "The add member control is outside the verified row." => "add-control-outside-row",
+        "Could not open the member picker." => "member-picker-unavailable",
+        "Could not find the member search." => "member-search-unavailable",
+        "The member search did not uniquely match." => "member-search-ambiguous",
+        "The member selection has no visible bounds." => "member-selection-invisible",
+        "The selected member could not be verified." => "member-selection-unconfirmed",
+        "The add button is unavailable." => "add-confirm-unavailable",
+        "The add confirmation has no visible bounds." => "add-confirm-invisible",
+        _ => "other"
+    };
+
     internal static async Task CreateGroupAndWelcome(WeChatClient client, string customer, string adviser,
         string requestedName, string welcome, Func<Task<bool>> prepareContacts, Func<Task<bool>> mayContinue,
         Func<GroupProgress, Task> report, Func<Task>? beginCreation = null, Action<string>? trace = null)
@@ -980,10 +1157,13 @@ internal static class GroupWorker
                     throw new OperationCanceledException("The active conversation changed before group creation.");
                 SupperMouseKey.CheckDesktopInput();
             }
-            actionStarted = true;
             phase = "creation";
             trace?.Invoke("creation-started");
-            var create = await client.CreateOwnerChatGroup("", "", [adviser]);
+            var create = await client.OwnerGroup.CreateOwnerChatGroup("", "", [adviser], () =>
+            {
+                actionStarted = true;
+                trace?.Invoke("creation-confirm-started");
+            });
             if (!create.Success)
             {
                 trace?.Invoke("creation-failed-" + GroupCreationFailure(create.Error));
@@ -1046,8 +1226,7 @@ internal static class GroupWorker
         catch
         {
             trace?.Invoke("failed-" + phase);
-            await report(new(welcomeSent ? "renameFailed" : created ? "welcomeFailed" : actionStarted ? "uncertain"
-                : actionGranted ? "notStarted" : "cancelled"));
+            await report(new(GroupFailureState(actionGranted, actionStarted, created, welcomeSent)));
             throw;
         }
         finally
@@ -1055,6 +1234,10 @@ internal static class GroupWorker
             if (listenerPaused) await client.ResumeMessageListener();
         }
     }
+
+    internal static string GroupFailureState(bool actionGranted, bool confirmationAttempted, bool created, bool welcomeSent) =>
+        welcomeSent ? "renameFailed" : created ? "welcomeFailed" : confirmationAttempted ? "uncertain"
+        : actionGranted ? "notStarted" : "cancelled";
 
     internal static string GroupCreationFailure(string? error) => error switch
     {
@@ -1066,9 +1249,12 @@ internal static class GroupWorker
         "未找到联系人搜索结果。" => "adviser-search-results-missing",
         "加好友入群时发生错误！" => "adviser-picker-missing",
         "没有找到当前私聊的添加成员按钮。" => "add-member-button-missing",
+        "未打开联系人选择窗口。" => "member-picker-missing",
+        "选择联系人窗口已经打开。" => "member-picker-already-open",
         "错误：没有发现 聊天信息 按钮，请检查原因！" => "chat-info-button-missing",
         "错误：按钮名 完成 不能点击！" => "confirm-button-disabled",
         "点击 完成 按钮出错！" => "confirm-button-missing",
+        "建群确认后选择窗口仍未关闭，结果待核实。" => "confirm-window-still-open",
         "无法定位到发起群聊的好友。" => "customer-chat-not-found",
         "当前私聊和发起群聊的好友不一致。" => "customer-chat-mismatch",
         _ => "other"
@@ -1188,12 +1374,15 @@ internal static class GroupWorker
     }
 
     internal static bool HasVisibleGroupText(WeChatClient client, string text)
+        => CountVisibleGroupText(client, text) > 0;
+
+    internal static int CountVisibleGroupText(WeChatClient client, string text)
     {
         var messages = client.MainWindow.FindFirstDescendant(condition =>
             condition.ByControlType(ControlType.List).And(condition.ByAutomationId("chat_message_list")));
         var items = messages?.FindAllChildren(condition => condition.ByControlType(ControlType.ListItem));
-        return items?.Any(item => item.Name == text || item.FindFirstDescendant(condition =>
-            condition.ByControlType(ControlType.Text).And(condition.ByName(text))) is not null) == true;
+        return items?.Count(item => item.Name == text || item.FindFirstDescendant(condition =>
+            condition.ByControlType(ControlType.Text).And(condition.ByName(text))) is not null) ?? 0;
     }
 }
 

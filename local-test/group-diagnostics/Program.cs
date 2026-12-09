@@ -1,5 +1,46 @@
 using System;
 using System.Reflection;
+using System.Drawing;
+using System.Linq;
+using FlaUI.Core.Definitions;
+using FlaUI.UIA3;
+using WeChatAuto.Components;
+
+if (args.Length == 5 && args[0] == "--invite-dry-run")
+{
+    var bridge = Assembly.Load("WeChatBridge");
+    var sessionType = bridge.GetType("BridgeSession", throwOnError: true)!;
+    using var session = (IDisposable)sessionType.GetMethod("Open", BindingFlags.Static | BindingFlags.NonPublic)!
+        .Invoke(null, [int.Parse(args[1]), null])!;
+    var client = (WeChatClient)sessionType.GetProperty("Client", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .GetValue(session)!;
+    try
+    {
+        var members = await client.OwnerGroup.GetVisibleRecordedGroupMembers(args[2]);
+        Console.WriteLine($"visibleMembers={members.Count}; customerPresent={members.Contains(args[4])}");
+        var result = await client.OwnerGroup.AddVerifiedMemberByAlias(args[2], args[3], args[4],
+            () => throw new InvalidOperationException("Dry run must never submit."));
+        Console.WriteLine($"dryRunSuccess={result.Success} reason={result.Error}");
+    }
+    catch (InvalidOperationException error) when (error.Message == "Dry run must never submit.")
+    {
+        Console.WriteLine("dryRunSelectionVerified=True; invitation not submitted.");
+    }
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--member-layout")
+{
+    using var automation = new UIA3Automation();
+    var window = automation.FromHandle((IntPtr)long.Parse(args[1]));
+    var pane = window.FindFirstDescendant(cf => cf.ByClassName("mmui::ChatRoomMemberInfoView"));
+    var list = pane?.FindFirstDescendant(cf => cf.ByAutomationId("chat_member_list"));
+    var members = list?.FindAllChildren(cf => cf.ByControlType(ControlType.ListItem));
+    Console.WriteLine($"pane={pane?.BoundingRectangle} list={list?.BoundingRectangle} class={list?.Properties.ClassName.ValueOrDefault} count={members?.Length}");
+    foreach (var member in members ?? Array.Empty<FlaUI.Core.AutomationElements.AutomationElement>())
+        Console.WriteLine($"member={member.BoundingRectangle}");
+    return;
+}
 
 var worker = Assembly.Load("WeChatBridge").GetType("GroupWorker", throwOnError: true)!;
 var map = worker.GetMethod("GroupCreationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -10,7 +51,10 @@ var cases = new (string? Error, string Expected)[]
     ("联系人选择控件不可用。", "adviser-toggle-unavailable"),
     ("未能确认联系人已选中。", "adviser-selection-unconfirmed"),
     ("没有找到当前私聊的添加成员按钮。", "add-member-button-missing"),
+    ("未打开联系人选择窗口。", "member-picker-missing"),
+    ("选择联系人窗口已经打开。", "member-picker-already-open"),
     ("点击 完成 按钮出错！", "confirm-button-missing"),
+    ("建群确认后选择窗口仍未关闭，结果待核实。", "confirm-window-still-open"),
     ("customer name and private message", "other"),
     (null, "other")
 };
@@ -21,3 +65,57 @@ foreach (var (error, expected) in cases)
         throw new InvalidOperationException($"Failure classification mismatch: expected {expected}, got {actual}");
 }
 Console.WriteLine($"Group diagnostics: {cases.Length} classifications passed.");
+
+var inviteFailure = worker.GetMethod("GroupInvitationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
+var invitationCases = new (string? Error, string Expected)[]
+{
+    ("Could not locate the member grid.", "member-grid-unavailable"),
+    ("The member grid layout could not be verified.", "member-grid-layout"),
+    ("The add member control is outside the verified row.", "add-control-outside-row"),
+    ("Could not open the member picker.", "member-picker-unavailable"),
+    ("The member search did not uniquely match.", "member-search-ambiguous"),
+    ("The selected member could not be verified.", "member-selection-unconfirmed"),
+    ("The add button is unavailable.", "add-confirm-unavailable"),
+    ("private customer name", "other"),
+    (null, "other")
+};
+foreach (var (error, expected) in invitationCases)
+{
+    if (!Equals(inviteFailure.Invoke(null, [error]), expected))
+        throw new InvalidOperationException($"Invitation failure classification mismatch: {expected}");
+}
+Console.WriteLine($"Group invitation diagnostics: {invitationCases.Length} classifications passed.");
+
+var failureState = worker.GetMethod("GroupFailureState", BindingFlags.Static | BindingFlags.NonPublic)!;
+var failureCases = new (bool Granted, bool Clicked, bool Created, bool Welcomed, string Expected)[]
+{
+    (false, false, false, false, "cancelled"),
+    (true, false, false, false, "notStarted"),
+    (true, true, false, false, "uncertain"),
+    (true, true, true, false, "welcomeFailed"),
+    (true, true, true, true, "renameFailed")
+};
+foreach (var (granted, clicked, created, welcomed, expected) in failureCases)
+{
+    if (!Equals(failureState.Invoke(null, [granted, clicked, created, welcomed]), expected))
+        throw new InvalidOperationException($"Group failure state mismatch: {expected}");
+}
+Console.WriteLine($"Group confirmation stages: {failureCases.Length} cases passed.");
+
+var windows = Assembly.Load("WeChatBridge").GetType("WeChatWindows", throwOnError: true)!;
+var expand = windows.GetMethod("ExpandedBounds", BindingFlags.Static | BindingFlags.NonPublic)!;
+var layouts = new (Rectangle Window, Rectangle WorkArea, uint Dpi, bool Fill)[]
+{
+    (new Rectangle(100, 80, 600, 500), new Rectangle(0, 0, 1920, 1040), 96, false),
+    (new Rectangle(-1500, 20, 600, 500), new Rectangle(-1920, 0, 1920, 1040), 144, false),
+    (new Rectangle(2600, -800, 500, 450), new Rectangle(1920, -1080, 1600, 900), 120, true),
+    (new Rectangle(1900, 1000, 500, 400), new Rectangle(0, 0, 1920, 1040), 192, false),
+};
+foreach (var (window, workArea, dpi, fill) in layouts)
+{
+    var result = (Rectangle)expand.Invoke(null, [window, workArea, dpi, fill])!;
+    if (!workArea.Contains(result) || result.Width <= 0 || result.Height <= 0
+        || (fill && result.Width != workArea.Width))
+        throw new InvalidOperationException($"Expanded window is outside its display: {result}");
+}
+Console.WriteLine($"Window layouts: {layouts.Length} display and DPI cases passed.");

@@ -83,7 +83,7 @@ class HistoryReaderTests(unittest.TestCase):
             with (patch.multiple(server, ACTIVE_ACCOUNT=account, CLI=Path(__file__), AUTOMATION_PAUSED=Event(),
                                  BACKGROUND_INBOX={"revision": None}),
                   patch.object(server, "reader_files_current", return_value=True),
-                  patch.object(server, "wechat_cli", return_value=[session]),
+                  patch.object(server, "background_sessions", return_value=[session]),
                   patch.object(server, "read_background_texts", side_effect=[failed, verified])):
                 server.init_database()
                 with closing(server.database()) as db, db:

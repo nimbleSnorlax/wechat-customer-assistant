@@ -97,7 +97,7 @@ internal sealed class BridgeSession : IDisposable
         if (Usable(back))
         {
             SupperMouseKey.CheckDesktopInput();
-            back!.Click();
+            Activate(back!);
             if (await WaitForList()) return;
         }
 
@@ -108,7 +108,7 @@ internal sealed class BridgeSession : IDisposable
         if (Usable(chats))
         {
             SupperMouseKey.CheckDesktopInput();
-            chats!.Click();
+            Activate(chats!);
             if (await WaitForList()) return;
         }
         if (WeChatWindows.TryExpandCompactWindow(pid, fillWorkArea: true) && await WaitForList()) return;
@@ -116,6 +116,12 @@ internal sealed class BridgeSession : IDisposable
 
         static bool Usable(AutomationElement? button) =>
             button?.IsEnabled == true && !button.Properties.IsOffscreen.ValueOrDefault;
+
+        static void Activate(AutomationElement button)
+        {
+            if (button.Patterns.Invoke.TryGetPattern(out var invoke)) invoke.Invoke();
+            else button.Click();
+        }
 
         async Task<bool> WaitForList()
         {

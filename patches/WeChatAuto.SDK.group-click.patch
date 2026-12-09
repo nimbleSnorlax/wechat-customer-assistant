@@ -1,6 +1,108 @@
+diff --git a/WeChatAuto4_X/WeChatAuto/Components/Group.cs b/WeChatAuto4_X/WeChatAuto/Components/Group.cs
+index 5dce65b..be374de 100644
+--- a/WeChatAuto4_X/WeChatAuto/Components/Group.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/Group.cs
+@@ -63,7 +63,12 @@ namespace WeChatAuto.Components
+                 var button = RootBotton;
+                 if (button != null)
+                 {
+-                    button.Click();
++                    var bounds = button.BoundingRectangle;
++                    if (!bounds.IsEmpty && this._Client.MainWindow.BoundingRectangle.Contains(bounds.Center()))
++                    {
++                        this._Client.MainWindow.Focus();
++                        SupperMouseKey.LeftClick(bounds.Center());
++                    }
+                     // 下面是稳定版本
+                     // var point = button.GetClickablePoint();
+                     // Mouse.Position = point.Confusion(5, 0);
+@@ -172,7 +177,13 @@ namespace WeChatAuto.Components
+                 else
+                 {
+                     index++;
+-                    rootButton.ClickEnhance(this._Client.MainWindow);
++                    // Some WeChat versions expose this visible button without a UIA clickable
++                    // point. Use its verified bounds instead of waiting for that point.
++                    var bounds = rootButton.BoundingRectangle;
++                    if (bounds.IsEmpty || !this._Client.MainWindow.BoundingRectangle.Contains(bounds.Center()))
++                        return null;
++                    this._Client.MainWindow.Focus();
++                    SupperMouseKey.LeftClick(bounds.Center());
+                 }
+             }
+ 
+@@ -624,4 +635,4 @@ namespace WeChatAuto.Components
+             return Result.Ok();
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+index b5c896f..37e39e4 100644
 --- a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
 +++ b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
-@@ -396,8 +396,12 @@
+@@ -288,13 +288,14 @@ namespace WeChatAuto.Components
+         /// <param name="groupName">群聊名称,不能与历史的群聊名称重复</param>
+         /// <param name="firstWho">首个成员名称，必须是好友，不能是群聊名称，用来创建群聊定位,可以为空，如果为空，则以当前聊天的好友为基准创建群聊</param>
+         /// <param name="memberName">成员名称,成员数量要大于0</param>
++        /// <param name="beforeConfirmation">在提交建群确认前调用，用于记录结果是否可能不确定。</param>
+         /// <returns>是否创建成功,如果创建失败，则显示原因,具体请参考<see cref="Result"/></returns>
+-        public async Task<Result> CreateOwnerChatGroup(string groupName, string firstWho, string[] memberName)
++        public async Task<Result> CreateOwnerChatGroup(string groupName, string firstWho, string[] memberName, Action beforeConfirmation = null)
+         {
+-            return await WeChatInvoker.Call(CreateOwnerChatGroupCore, groupName, firstWho, memberName);
++            return await WeChatInvoker.Call(CreateOwnerChatGroupCore, groupName, firstWho, memberName, beforeConfirmation);
+         }
+ 
+-        private Result CreateOwnerChatGroupCore(UIA3Automation automation, string groupName, string firstWho, string[] memberName)
++        private Result CreateOwnerChatGroupCore(UIA3Automation automation, string groupName, string firstWho, string[] memberName, Action beforeConfirmation)
+         {
+             if (memberName == null || memberName.Count() < 1)
+                 return Result.Fail("memberName参数不能为空并且count()要大于0");
+@@ -305,7 +306,7 @@ namespace WeChatAuto.Components
+             if (!result.Success) return result;
+             result = _FindMemberAndClick(memberName);
+             if (!result.Success) return result;
+-            result = _ClickFinishButton(automation);
++            result = _ClickFinishButton(automation, beforeConfirmation);
+             if (!result.Success) return result;
+             this.CloseChatInfoPane();
+             return string.IsNullOrWhiteSpace(groupName)
+@@ -313,7 +314,7 @@ namespace WeChatAuto.Components
+                 : ChangeOwnerChatGroupNameCore(automation, groupName);
+         }
+ 
+-        private Result _ClickFinishButton(UIA3Automation automation)
++        private Result _ClickFinishButton(UIA3Automation automation, Action beforeConfirmation)
+         {
+             var finishButtonRetry = Retry.WhileNull(() => FindSessionPicker()?.FindFirstDescendant(cf =>
+                     cf.ByControlType(ControlType.Button).And(cf.ByAutomationId("confirm_btn"))),
+@@ -323,13 +324,17 @@ namespace WeChatAuto.Components
+                 var finishButton = finishButtonRetry.Result.AsButton();
+                 if (finishButton.IsEnabled)
+                 {
+-                    var point = finishButton.BoundingRectangle.SafeRandomPoint();
+-                    Mouse.Position = point;
+-                    RandomWait.Wait(100, 300);
+-                    SupperMouseKey.MoveTo(point.Confusion(10, 5));
+-                    RandomWait.Wait(300, 900);
+-                    SupperMouseKey.LeftClick();
++                    SupperMouseKey.CheckDesktopInput();
++                    beforeConfirmation?.Invoke();
++                    // Some WeChat builds expose Invoke without executing the button.
++                    // Do not retry confirmation: the result could be ambiguous.
++                    finishButton.Click();
+                     RandomWait.Wait(1500, 5000);
++                    var closed = Retry.WhileTrue(() => FindSessionPicker() is { } picker
++                        && !picker.Properties.IsOffscreen.ValueOrDefault,
++                        TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(200));
++                    if (!closed.Success)
++                        return Result.Fail("建群确认后选择窗口仍未关闭，结果待核实。");
+                     return Result.Ok();
+                 }
+                 else
+@@ -396,11 +401,17 @@ namespace WeChatAuto.Components
                          var list = resultPaneRetry.Result.AsListBox();
                          var items = list.FindAllChildren(cf => cf.ByControlType(ControlType.CheckBox));
                          var exact = items.Where(item => item.Name.Trim().Equals(who.Trim(), StringComparison.Ordinal)).Take(2).ToArray();
@@ -15,7 +117,13 @@
                          if (toggle.ToggleState.Value != ToggleState.On)
                          {
                              SupperMouseKey.CheckDesktopInput();
-@@ -422,19 +426,36 @@
++                            // Qt exposes Toggle on this control even when Toggle() does nothing.
++                            // Click the exact search result, then verify the reported selection.
+                             exact[0].Click();
+                             var selected = Retry.WhileFalse(() => toggle.ToggleState.Value == ToggleState.On,
+                                 TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(150));
+@@ -421,21 +432,66 @@ namespace WeChatAuto.Components
+ 
          private Result __ClickAddGroupButton(UIA3Automation automation, string firstWho)
          {
 -            var padButtonRetry = Retry.WhileNull(FindChatInfoButton, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
@@ -29,12 +137,25 @@
 +                if (button.Patterns.Invoke.TryGetPattern(out var invoke)) invoke.Invoke();
 +                else button.Click();
 +            }
++            bool PickerVisible() => FindSessionPicker() is { } picker && !picker.Properties.IsOffscreen.ValueOrDefault;
++            Result OpenPicker(AutomationElement button)
++            {
++                if (PickerVisible()) return Result.Fail("选择联系人窗口已经打开。");
++                Activate(button);
++                var shown = Retry.WhileFalse(PickerVisible, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
++                if (!shown.Success && FindVisibleAdd() is { } current && !PickerVisible())
++                {
++                    SupperMouseKey.CheckDesktopInput();
++                    current.Click();
++                    shown = Retry.WhileFalse(PickerVisible, TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(200));
++                }
++                return shown.Success ? Result.Ok() : Result.Fail("未打开联系人选择窗口。");
++            }
 +            // The member pane can already be open; clicking the info button again closes it.
 +            var existing = FindVisibleAdd();
 +            if (existing != null)
 +            {
-+                Activate(existing);
-+                return Result.Ok();
++                return OpenPicker(existing);
 +            }
 +            var padButtonRetry = Retry.WhileNull(() =>
 +            {
@@ -52,11 +173,141 @@
 -                            .And(cf.ByClassName("mmui::ChatMemberActionView"))),
 -                    TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
 +                var add = Retry.WhileNull(FindVisibleAdd, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
++                if (!add.Success)
++                {
++                    // Some WeChat builds expose Invoke but do not open the pane when invoked.
++                    // Only use a physical click if the pane is still closed; otherwise it would close it.
++                    var pane = _Client.MainWindow.FindFirstDescendant(cf => cf.ByAutomationId("single_chat_info_view"));
++                    if (pane == null || pane.Properties.IsOffscreen.ValueOrDefault)
++                    {
++                        padButton = FindChatInfoButton();
++                        if (padButton != null && padButton.IsEnabled && !padButton.Properties.IsOffscreen.ValueOrDefault)
++                        {
++                            SupperMouseKey.CheckDesktopInput();
++                            padButton.Click();
++                            add = Retry.WhileNull(FindVisibleAdd, TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(200));
++                        }
++                    }
++                }
                  if (!add.Success)
                      return Result.Fail("没有找到当前私聊的添加成员按钮。");
 -                SupperMouseKey.CheckDesktopInput();
 -                add.Result.Click();
-+                Activate(add.Result);
-                 return Result.Ok();
+-                return Result.Ok();
++                return OpenPicker(add.Result);
              }
              return Result.Fail("错误：没有发现 聊天信息 按钮，请检查原因！");
+         }
+@@ -467,11 +523,108 @@ namespace WeChatAuto.Components
+ 
+ 
+         /// <summary>
+-        /// 添加群聊成员，适用于自有群
++        /// 读取已打开群聊信息中可见的成员。
+         /// </summary>
+-        /// <param name="groupName">群聊名称,可以为空，则在焦点聊天群聊中添加群聊成员</param>
+-        /// <param name="memberName">成员名称</param>
+-        /// <returns>微信响应结果<see cref="ChatResponse"/></returns>
++        /// <param name="expectedGroup">当前群名称。</param>
++        public async Task<List<string>> GetVisibleRecordedGroupMembers(string expectedGroup)
++        {
++            var head = await _Client.GetTitle();
++            if (!head.CanTalk() || head.HeaderType != ChatType.群聊 || head.Title != expectedGroup)
++                return new List<string>();
++            return await WeChatInvoker.Call((UIA3Automation automation) =>
++            {
++                var pane = PaneRoot;
++                var members = ChatMemberList;
++                return pane == null || members == null
++                    ? new List<string>()
++                    : members.Select(member => member.Name).Where(name => !string.IsNullOrWhiteSpace(name)).ToList();
++            });
++        }
++
++        /// <summary>按微信号核对唯一结果后添加自有群成员。</summary>
++        /// <param name="expectedGroup">当前群名称。</param>
++        /// <param name="alias">客户微信号。</param>
++        /// <param name="expectedName">预期显示名称。</param>
++        /// <param name="beforeConfirmation">提交添加前记录动作已开始。</param>
++        public async Task<Result> AddVerifiedMemberByAlias(string expectedGroup, string alias, string expectedName, Action beforeConfirmation)
++        {
++            if (string.IsNullOrWhiteSpace(expectedGroup) || string.IsNullOrWhiteSpace(alias) || string.IsNullOrWhiteSpace(expectedName))
++                return Result.Fail("Missing group or member identity.");
++            var head = await _Client.GetTitle();
++            if (!head.CanTalk() || head.HeaderType != ChatType.群聊 || head.Title != expectedGroup)
++                return Result.Fail("The active group does not match.");
++            return await WeChatInvoker.Call(AddVerifiedMemberByAliasCore, expectedGroup, alias, expectedName, beforeConfirmation);
++        }
++
++        private Result AddVerifiedMemberByAliasCore(UIA3Automation automation, string groupName, string alias, string expectedName, Action beforeConfirmation)
++        {
++            if (!CheckGroup(automation, groupName)) return Result.Fail("Could not open group details.");
++            var pane = PaneRoot;
++            var members = ChatMemberList;
++            if (pane == null || members == null || members.Length < 2)
++                return Result.Fail("Could not locate the member grid.");
++            var first = members[0].BoundingRectangle;
++            var second = members[1].BoundingRectangle;
++            var last = members[members.Length - 1].BoundingRectangle;
++            var step = second.Center().X - first.Center().X;
++            if (first.IsEmpty || second.IsEmpty || last.IsEmpty || step <= 0 ||
++                Math.Abs(first.Center().Y - second.Center().Y) > first.Height / 2)
++                return Result.Fail("The member grid layout could not be verified.");
++            var point = new Point(last.Center().X + step, last.Center().Y);
++            if (!pane.BoundingRectangle.Contains(point) || point.X + first.Width / 3 >= pane.BoundingRectangle.Right)
++                return Result.Fail("The add member control is outside the verified row.");
++            _Client.MainWindow.Focus();
++            SupperMouseKey.MoveTo(point);
++            RandomWait.Wait(300, 600);
++            SupperMouseKey.LeftClick();
++            var picker = Retry.WhileNull(() => FindSessionPicker(), TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(150));
++            if (!picker.Success) return Result.Fail("Could not open the member picker.");
++            try
++            {
++            var search = picker.Result.FindFirstDescendant(cf => cf.ByControlType(ControlType.Edit).And(cf.ByName("搜索")));
++            if (search == null) return Result.Fail("Could not find the member search.");
++            search.AsTextBox().Text = alias;
++            RandomWait.Wait(1200, 1600);
++            var list = picker.Result.FindFirstDescendant(cf => cf.ByAutomationId("sp_search_result_list"));
++            var matches = list?.FindAllChildren(cf => cf.ByControlType(ControlType.CheckBox)) ?? Array.Empty<AutomationElement>();
++            if (matches.Length != 1 || matches[0].Name != expectedName || !matches[0].Patterns.Toggle.IsSupported)
++                return Result.Fail("The member search did not uniquely match.");
++            var toggle = matches[0].Patterns.Toggle.Pattern;
++            if (toggle.ToggleState.Value != ToggleState.On)
++            {
++                var bounds = matches[0].BoundingRectangle;
++                if (bounds.IsEmpty) return Result.Fail("The member selection has no visible bounds.");
++                SupperMouseKey.LeftClick(bounds.Center());
++            }
++            if (!Retry.WhileFalse(() => toggle.ToggleState.Value == ToggleState.On, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(100)).Success)
++                return Result.Fail("The selected member could not be verified.");
++            var add = picker.Result.FindFirstDescendant(cf => cf.ByAutomationId("confirm_btn"));
++            if (add == null || !add.IsEnabled) return Result.Fail("The add button is unavailable.");
++            if (add.BoundingRectangle.IsEmpty) return Result.Fail("The add confirmation has no visible bounds.");
++            beforeConfirmation?.Invoke();
++            SupperMouseKey.LeftClick(add.BoundingRectangle.Center());
++            RandomWait.Wait(1000, 1800);
++            var confirm = _Client.MainWindow.FindFirstByXPath("/Window/Group/Group/Group/Button[@Name='邀请'][@ClassName='mmui::XOutlineButton']");
++            if (confirm != null && confirm.IsEnabled) confirm.Click();
++            RandomWait.Wait(1000, 1800);
++            CloseChatInfoPane();
++            return Result.Ok();
++            }
++            finally
++            {
++                var remaining = FindSessionPicker();
++                var cancel = remaining?.FindFirstDescendant(cf => cf.ByAutomationId("cancel_btn"));
++                if (cancel != null && cancel.IsEnabled && !cancel.BoundingRectangle.IsEmpty)
++                {
++                    try { SupperMouseKey.LeftClick(cancel.BoundingRectangle.Center()); }
++                    catch (Exception) { /* Preserve the original failure for diagnostics. */ }
++                }
++            }
++        }
++
++        /// <summary>添加群聊成员，适用于自有群。</summary>
++        /// <param name="groupName">群聊名称，可以为空以使用当前群。</param>
++        /// <param name="memberName">成员名称。</param>
+         public async Task AddOwnerChatGroupMember(string groupName, OneOf<string, string[]> memberName)
+         {
+             if (!string.IsNullOrWhiteSpace(groupName))

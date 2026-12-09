@@ -69,11 +69,11 @@ BACKGROUND_LOCK = threading.Lock()
 BACKGROUND_SCAN_LOCK = threading.Lock()
 BACKGROUND_DISPATCH_LOCK = threading.Lock()
 BACKGROUND_GROUP_MODEL_LOCK = threading.Lock()
+BACKGROUND_GROUP_VERIFY_LOCK = threading.Lock()
 BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
 BACKGROUND_RECOVERY = None
 BACKGROUND_RECONNECT_SECONDS = 5 * 60
 BACKGROUND_MODEL_RETRY_DELAY = 20
-BACKGROUND_GROUP_REPLY_WAIT = 3
 BACKGROUND_GROUP_MODEL_TIMEOUT = 32
 BACKGROUND_CONTACT_RETRY_DELAY = 30
 BACKGROUND_DESKTOP_RETRY_DELAY = 20
@@ -83,6 +83,20 @@ BACKGROUND_FOCUS_RETRY_DELAY = 15
 APP_DIAGNOSTIC_LOCK = threading.Lock()
 APP_DIAGNOSTIC_EVENTS = frozenset({"scan-started", "queued-reply", "queued-group", "queued-both",
     "dispatch-reply", "dispatch-group", "group-eligible", "group-ineligible", "group-error",
+    "group-decision-started", "group-existing-confirmed", "group-existing-unconfirmed", "group-existing-recorded",
+    "group-record-id-started", "group-record-id-present", "group-record-id-not-found", "group-record-id-unavailable",
+    "group-record-members-complete", "group-record-customer-missing", "group-record-adviser-missing",
+    "group-record-owner-missing", "group-record-members-unavailable",
+    "group-record-id-unrecorded", "group-record-adviser-changed", "group-invite-already-present",
+    "group-invite-identity-unsafe", "group-invite-previous-unconfirmed", "group-invite-dispatched",
+    "group-invite-start-denied-identity", "group-invite-start-denied-state",
+    "group-invite-started", "group-invite-not-started", "group-invite-unconfirmed", "group-invite-confirmed", "group-invite-reconciled",
+    "group-reinvite-welcome-started", "group-reinvite-welcome-sent", "group-reinvite-welcome-unconfirmed", "group-reinvite-welcome-denied",
+    "group-decision-timeout", "group-decision-http-error", "group-decision-connection-error", "group-decision-other-error",
+    "group-lookup-started", "group-lookup-candidate", "group-lookup-not-found",
+    "group-lookup-ambiguous", "group-lookup-unavailable",
+    "group-snapshot-ready", "group-snapshot-unavailable", "group-id-started", "group-id-candidate",
+    "group-id-unavailable", "group-id-ambiguous", "group-id-preexisting",
     "reader-error", "source-verified", "source-changed", "source-unavailable", "queue-changed",
     "no-pending", "defer-reply", "defer-group", "defer-account", "queue-acknowledged",
     "source-event-mismatch", "source-text-mismatch", "source-images-mismatch",
@@ -91,7 +105,8 @@ APP_DIAGNOSTIC_EVENTS = frozenset({"scan-started", "queued-reply", "queued-group
     "plan-started", "plan-paused", "plan-target-disabled", "plan-target-missing", "plan-revision-changed",
     "plan-pending-changed", "plan-reused", "plan-already-finished", "plan-fixed", "plan-model",
     "plan-model-missing", "plan-references-found", "plan-references-empty", "plan-context-present",
-    "plan-context-empty", "plan-ready", "plan-save-skipped", "plan-lookup-busy",
+    "plan-context-empty", "plan-ready", "plan-save-skipped", "plan-lookup-busy", "plan-group-context-confirmed",
+    "plan-group-context-unverified",
     "model-first-started", "model-first-finished", "model-first-error", "model-rewrite-started",
     "model-rewrite-finished", "model-rewrite-error", "model-search-requested", "model-search-found",
     "model-search-empty", "model-answer-first", "model-answer-rewrite", "model-answer-fallback",
@@ -241,6 +256,21 @@ def init_database(directory=None):
                 id TEXT PRIMARY KEY, customer_id TEXT NOT NULL UNIQUE,
                 group_name TEXT NOT NULL, state TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS group_attempts (
+                id INTEGER PRIMARY KEY, receipt_id TEXT NOT NULL, customer_id TEXT NOT NULL,
+                adviser_id TEXT NOT NULL, started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                state TEXT NOT NULL, actual_group_name TEXT
+            );
+            CREATE INDEX IF NOT EXISTS group_attempts_receipt ON group_attempts(receipt_id, id);
+            CREATE TABLE IF NOT EXISTS group_invitations (
+                group_id TEXT NOT NULL, customer_id TEXT NOT NULL, event_id TEXT NOT NULL,
+                state TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY(group_id, customer_id)
+            );
+            CREATE TABLE IF NOT EXISTS group_invitation_welcomes (
+                event_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, customer_id TEXT NOT NULL,
+                state TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS reply_jobs (
                 id TEXT PRIMARY KEY, recipient TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL,
                 revision TEXT
@@ -283,6 +313,10 @@ def init_database(directory=None):
             );
         """)
         connection.execute("BEGIN IMMEDIATE")
+        attempt_columns = {row["name"] for row in connection.execute("PRAGMA table_info(group_attempts)")}
+        for column in ("baseline", "event_id", "identity_status", "group_candidate"):
+            if column not in attempt_columns:
+                connection.execute(f"ALTER TABLE group_attempts ADD COLUMN {column} TEXT")
         document_columns = {row["name"] for row in connection.execute("PRAGMA table_info(documents)")}
         for column, default in (("triggers", ""), ("kind", "document"), ("image_file", ""), ("analysis", "")):
             if column not in document_columns:
@@ -563,6 +597,11 @@ def recover_interrupted_operations(directory=None):
                 f"UPDATE {table} SET state=CASE WHEN EXISTS (SELECT 1 FROM operation_records r "
                 f"WHERE r.kind=? AND r.receipt_id={table}.id AND json_extract(r.details,'$.outcome') IS NULL) "
                 "THEN ? ELSE 'uncertain' END WHERE state=?", (kind, success, interrupted))
+        connection.execute(
+            "UPDATE group_attempts SET state=(SELECT state FROM group_jobs WHERE id=group_attempts.receipt_id), "
+            "updated_at=? WHERE state='authorized' AND EXISTS "
+            "(SELECT 1 FROM group_jobs WHERE id=group_attempts.receipt_id AND state IN ('created','uncertain'))",
+            (datetime.now(timezone.utc).isoformat(timespec="milliseconds"),))
 
 
 def clear_unconfirmed_group(record_id):
@@ -1910,6 +1949,7 @@ UNSUPPORTED_REPLY_ACTION = re.compile(
     r"稍等(?:片刻|一下|哈)?|请(?:您)?稍候|等我(?:一下|查|看|确认)|"
     r"(?:我|我们|这边)(?:先|现在|马上|稍后|回头|晚点|帮[您你])?(?:看(?:一下|看|下)|先去看看)"
     r"|(?:我|我们|这边)(?:先|现在|马上|稍后|回头|晚点|帮[您你])(?:去)?(?:查|核实|确认|修改|处理|修复|跟进)"
+    r"|(?:我|我们|这边)(?:再|稍后|回头|晚点)(?:帮(?:您|你))?(?:查|核实|对)(?:一下|下|查|核)?"
     r"|(?:稍后|回头|核实后|确认后|查完后)(?:再|会)?(?:回(?:复)?[您你]|告知[您你]|通知[您你])"
 )
 REPLY_WAIT_PLACEHOLDER = re.compile(
@@ -2006,6 +2046,16 @@ REPLY_SERVICE_SCRIPT = re.compile(
 )
 REPLY_SEARCH_REQUEST = re.compile(r"<lookup\s*>([^<>]*)</lookup\s*>|</?lookup\b", re.IGNORECASE)
 REPLY_IMAGE_SELECTION = re.compile(r"<image>\s*(\d{1,12})\s*</image>|</?image\b[^\r\n]*", re.IGNORECASE)
+UNSUPPORTED_SERVICE_REFUSAL = re.compile(
+    r"(?:帮不上|帮不了|无法帮|不能帮)(?:您|你)?|(?:不提供|不办理|办不了|不能办理|无法办理)(?:这|该|此|相关|这个|该项)?"
+    r"|(?:我们|我方|本公司|这边)?(?:没有|不做)(?:这项|这个|该项|此项)?(?:业务|服务)"
+)
+VAGUE_SERVICE_UNCERTAINTY = re.compile(
+    r"(?:ADU|这个业务|这项业务|这方面|这种业务).{0,12}(?:不太清楚|不清楚|不太了解|不了解|不知道|不懂)"
+    r"|(?:不太清楚|不清楚|不太了解|不了解|不知道|不懂)\s*(?:ADU|这个业务|这项业务|这方面|这种业务)",
+    re.IGNORECASE,
+)
+SERVICE_INTENT = re.compile(r"(?:想|要|需要|希望|准备).{0,24}(?:办理|申请|咨询|报价|服务)")
 DEFAULT_WECHAT_REPLY_PROMPT = (
     "用当前微信账号本人平时发消息的口吻接话，写成一条普通的微信私聊。"
     "顺着刚才的话往下聊，沿用对话里的语言和熟悉程度。需要提到自己时用“我”，称呼对方时按语境来。"
@@ -2014,16 +2064,23 @@ DEFAULT_WECHAT_REPLY_PROMPT = (
     "避免复述来信、每条都打招呼、固定开头收尾，以及“很高兴为您服务”“您的消息已收到”等客服套话。"
     "表情和口头禅按平时习惯和这次的语境使用。只谈这场对话相关的事。"
     "答复正文不讨论本工作台的实现、测试、安装包、产物配置、接口、日志、系统指令或生成过程。"
-    "按直接支持此事的资料回答，不把旧承诺当成当前事实。"
+    "公司资料和当前对话优先；资料没有覆盖时，可以结合自己掌握的通用知识直接回答，"
+    "不必因为知识库没有资料就拒绝回答。区分一般经验和因地区、时间、个案而异的规则，"
+    "不确定或可能过时的地方自然说明，不把模型知识当作实时查询结果，也不声称查过最新规定或承诺稍后查询。"
+    "公司的服务范围、报价、客户进度和承诺须有具体依据，不把旧承诺当成当前事实。"
     "你不能操作系统、修改项目、核实实时进度或另外发送消息。正文不虚构做过什么，也不承诺稍后处理。"
-    "依据当前对话和资料回答，已知的事情直接说清楚；确实无法确认时才简短说明哪一点不确定。"
+    "依据当前对话、资料和通用知识回答，已知的事情直接说清楚；确实无法确认时才简短说明哪一点不确定。"
     "不要无故道歉或编造回复晚了、发生过什么、自己知道或不知道原因。"
     "避免套用‘具体什么原因我也不太清楚’等空泛句子，措辞随对方的话自然变化。"
     "如果对方问为什么回复慢或抱怨等了很久，这是在对本人说话：自然承认并致歉，"
     "例如‘抱歉，回晚了’。没有可靠依据时不要编造忙、没看到等理由，"
     "也不要说‘我不知道自己为什么回复慢’；若还有其他问题，继续回答能确认的部分。"
     "还有其他明确问题时，接着说能确认的部分。别解释为什么不知道，也别顺带介绍自己能提供哪些服务。"
-    "不要追问客户、要求补资料或编造价格、时间、名称或结果。"
+    "没有查到资料不代表本人不能提供服务，不要因此说‘帮不上你’或拒绝办理。"
+    "客户表达办理意向时，自然承接需求，用能确认的通用知识继续沟通，"
+    "不要笼统说自己不懂或不了解这项业务；确有依据不提供该业务时可以如实说明。"
+    "对具体条件、价格或进度不了解时可以明确说出，不虚构处理进度或承诺。"
+    "需要区分地区或客户需求时，可以自然地问一个相关问题；不要反复追问，也不要编造价格、时间、名称或结果。"
 )
 
 
@@ -2032,19 +2089,18 @@ def reply_parts(answer, preview):
     return (answer[:heading.end()], answer[heading.end():]) if heading else ("", answer)
 
 
-def reply_asks_customer(body, refs):
+def reply_asks_customer(body, refs, group_confirmed=False):
     checked = re.sub(r"https?://[^\s，。！？]+", "", body)
-    return bool(
-        re.search(r"[?？]|请问|(?:请|麻烦)(?:您|你)?(?:提供|告知|补充|确认一下|告诉)", checked)
-        or (not refs and re.search(r"(?:建议|请|麻烦)(?:您|你)?(?:自行|另行)?(?:联系|咨询|询问)", checked))
-    )
+    if group_confirmed and "群" in checked and "顾问" in checked:
+        return False
+    return bool(not refs and re.search(r"(?:建议|请|麻烦)(?:您|你)?(?:自行|另行)?(?:联系|咨询|询问)", checked))
 
 
-def reply_line_is_blocked(text, refs):
+def reply_line_is_blocked(text, refs, group_confirmed=False):
     return (bool(PROJECT_IMPLEMENTATION.search(text))
             or bool(REPLY_GENERATION_NARRATION.search(text))
             or bool(UNSUPPORTED_REPLY_ACTION.search(text))
-            or reply_asks_customer(text, refs))
+            or reply_asks_customer(text, refs, group_confirmed))
 
 
 def reply_has_substance(text):
@@ -2053,7 +2109,7 @@ def reply_has_substance(text):
     return bool(re.search(r"\w", remaining))
 
 
-def usable_model_reply(answer, refs, preview, *, custom_rules=False):
+def usable_model_reply(answer, refs, preview, *, custom_rules=False, group_confirmed=False):
     if REPLY_SEARCH_REQUEST.search(answer):
         return None
     prefix, body = reply_parts(answer, preview)
@@ -2069,14 +2125,18 @@ def usable_model_reply(answer, refs, preview, *, custom_rules=False):
     # Apply the saved instruction in the prompt. The default phrase filter cannot resolve conflicts with it.
     if custom_rules:
         return answer
+    if not refs and UNSUPPORTED_SERVICE_REFUSAL.search(body):
+        return None
+    if VAGUE_SERVICE_UNCERTAINTY.search(body) or re.fullmatch(r"(?:我|我们|这边)?(?:也|还|暂时)?(?:不太清楚|不清楚|不了解|不知道)[。.!！\s]*", body):
+        return None
     if body.strip() in GENERIC_MODEL_REPLIES or REPLY_SERVICE_SCRIPT.search(body):
         return None
-    if not reply_line_is_blocked(body, refs):
+    if not reply_line_is_blocked(body, refs, group_confirmed):
         return answer
     kept = []
     for line in body.splitlines():
         sentences = re.split(r"(?<=[。！？])", line)
-        safe = "".join(part for part in sentences if not reply_line_is_blocked(part, refs)).strip()
+        safe = "".join(part for part in sentences if not reply_line_is_blocked(part, refs, group_confirmed)).strip()
         if safe:
             kept.append(safe)
     draft = "\n".join(kept)
@@ -2095,7 +2155,18 @@ def reply_fallback(message):
     return AI_REPLY_FALLBACK
 
 
-def model_reply(config, message, refs, preview, *, conversation=()):
+def qualify_failed_group_invitation(answer):
+    notice = "暂时还没确认你进群，我们先在这里沟通。"
+    if re.search(r"(?:已(?:经)?|成功|刚刚)(?:为你|帮你|把你|将你|.{0,4})?(?:拉进|加入|邀请|建好|建了|建群)"
+                 r"|群(?:聊)?(?:已经|已|成功)?(?:建好|建成|创建成功)|(?:你|您)(?:已经|已)(?:进群|入群)",
+                 answer):
+        return notice
+    if "群" in answer and re.search(r"没(?:有|能)?|未|暂时|还没", answer):
+        return answer
+    return notice + answer
+
+
+def model_reply(config, message, refs, preview, *, conversation=(), group_confirmed=False, group_invite_failed=False):
     instruction = config["instruction"].strip()
     output = "先写一行“来意：”，再写“回复：”和可发送的正文。" if preview else "只输出可直接发给客户的回复正文。"
     tone_prompt = ""
@@ -2125,9 +2196,17 @@ def model_reply(config, message, refs, preview, *, conversation=()):
         + "补充要求没有涉及的部分按内置回复规则执行。历史语气仅用于措辞。"
         + "\n内置回复规则\n" + DEFAULT_WECHAT_REPLY_PROMPT
         + conversation_prompt
-        + "先核对参考资料能直接支持的结论，再回答客户问题。"
-        + "查不到或资料互相矛盾时，先说有把握的部分。不确定的那点用短句带过。"
+        + "参考资料可以支持的结论优先采用；没有资料时可以使用通用知识，直接回答能回答的部分。"
+        + "资料互相矛盾、涉及公司实际承诺，或政策和个案尚不确定时，说明不能确定的部分。"
         + "缺少依据时也不要让客户自行联系其他人核实。"
+        + ("\n已核实这个客户有之前创建的沟通群，群里有对应顾问。"
+           "客户咨询办理、方案、费用或其他具体专业问题时，先自然回答能够回答的内容，"
+           "并提醒客户可以在之前的群里向对应顾问咨询具体情况。普通问候和闲聊不必提群。"
+           "不要声称已通知顾问或保证顾问何时回复。" if group_confirmed else
+           "\n尚未确认客户和对应顾问当前都在同一个群里，不要仅凭聊天历史推断客户仍在群里或引导他去群内咨询。")
+        + ("\n本次客户要求建群或拉入群聊，但本次邀请没有确认完成。自然地说明这次暂未拉群成功，"
+           "可先在当前聊天继续沟通；不要声称已经建好群、已经邀请或保证何时完成。"
+           if group_invite_failed and not group_confirmed else "")
         + "\n" + tone_prompt
         + (f"\n工作台用户保存的补充要求\n{instruction}" if instruction else "")
         + "\n输出格式\n只给本次最终答复。直接说结论或说明目前哪一点还不确定。"
@@ -2168,11 +2247,12 @@ def model_reply(config, message, refs, preview, *, conversation=()):
         image = next((ref for ref in refs if selected and selected.group(1)
                       and str(ref.get("imageId", "")) == selected.group(1)), None)
         clean = REPLY_IMAGE_SELECTION.sub("", raw).strip()
-        return usable_model_reply(clean, refs, preview, custom_rules=bool(instruction)), image
+        return usable_model_reply(clean, refs, preview, custom_rules=bool(instruction), group_confirmed=group_confirmed), image
 
     search_allowed = reply_fallback(message) == AI_REPLY_FALLBACK
     search_prompt = (
-        "\n先判断已有资料是否足以回答。业务问题缺少依据时，先发起一次补充检索。"
+        "\n先判断已有资料是否足以回答。只有涉及公司资料等专有事实且需要补充依据时，才发起一次补充检索；"
+        "通用问题可以直接用你掌握的知识回答。"
         "对回复慢的抱怨、问候和普通寒暄属于聊天语境，不必为此检索业务资料。"
         "此时只返回 <lookup>精准关键词</lookup>，用不超过 120 字的问题关键词或同义词，"
         "工作台会查询知识卡片、资料文件和图片说明，返回结果后再作答。已有依据或仅需寒暄、致谢时直接给答复。"
@@ -2192,7 +2272,7 @@ def model_reply(config, message, refs, preview, *, conversation=()):
         diagnostic("model-search-found" if matches else "model-search-empty")
         refs = list({(row["name"], row["text"], row.get("imageId")): row for row in (*matches, *refs)}.values())[:3]
         context["补充检索结果"] = "已找到匹配资料" if matches else "没有找到能补充的资料"
-        rewrite = "补充检索已结束。先用结果核对能确认的部分，仍说不准的用一句话带过。"
+        rewrite = "补充检索已结束。用结果核对专有事实，也可以用通用知识回答；仍不确定的简短说明。"
     try:
         corrected = draft(system_prompt + "\n" + rewrite + "现在只输出最终答复。", timeout=18, retry=True)
         usable, image = finalize(corrected)
@@ -2202,6 +2282,8 @@ def model_reply(config, message, refs, preview, *, conversation=()):
     except AppError:
         pass
     fallback = reply_fallback(message)
+    if not refs and SERVICE_INTENT.search(message) and fallback == AI_REPLY_FALLBACK:
+        fallback = "好的，收到。"
     diagnostic("model-answer-fallback")
     if not preview and refs and fallback == AI_REPLY_FALLBACK:
         return REPLY_LOOKUP_FALLBACK, refs, None
@@ -3508,10 +3590,11 @@ def automation_revision(settings, catalog=None, *, legacy=False):
 
 def automation_readiness(reply, group, selected_targets, catalog):
     model_ready = bool(reply["baseUrl"] and reply["model"])
-    group_ready = bool(group["enabled"] and model_ready and not background_source_error())
     reply_ready = bool(reply["enabled"] and (selected_targets or test_contact_waiting(reply))
                        and (reply["mode"] == "fixed" or model_ready)
+                       and (not group["enabled"] or model_ready)
                        and not background_configuration_error(reply, selected_targets, catalog))
+    group_ready = bool(reply_ready and group["enabled"] and model_ready and not background_source_error())
     return reply_ready, group_ready
 
 
@@ -3662,7 +3745,7 @@ def read_background_texts(owner, chats, context_chats=(), context_limit=DEFAULTS
     raise AppError("后台接收暂时无法核对消息来源。", 503)
 
 
-def app_diagnostic(event, *, elapsed_ms=None, version=None):
+def app_diagnostic(event, *, elapsed_ms=None, version=None, event_id=None):
     """Record only fixed operational events, never message or contact details."""
     if event not in APP_DIAGNOSTIC_EVENTS or not (DATA / "cloud-diagnostics-enabled").is_file():
         return
@@ -3671,6 +3754,8 @@ def app_diagnostic(event, *, elapsed_ms=None, version=None):
         details += f" elapsed_ms={elapsed_ms}"
     if isinstance(version, str) and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", version):
         details += f" version={version}"
+    if isinstance(event_id, str) and re.fullmatch(r"[a-f0-9]{64}", event_id):
+        details += " event=" + hashlib.sha256(event_id.encode("ascii")).hexdigest()[:12]
     try:
         with APP_DIAGNOSTIC_LOCK:
             path = DATA / "automation-app.log"
@@ -3685,7 +3770,7 @@ def app_diagnostic(event, *, elapsed_ms=None, version=None):
 def existing_group_job(connection, group_id, former_id):
     # Older reservations did not distinguish preparation from starting the desktop action.
     return connection.execute(
-        "SELECT 1 FROM group_jobs WHERE state!='prepared' AND (customer_id=? OR customer_id COLLATE NOCASE=?)",
+        "SELECT id,state FROM group_jobs WHERE state!='prepared' AND (customer_id=? OR customer_id COLLATE NOCASE=?)",
         (group_id, former_id),
     ).fetchone()
 
@@ -3700,6 +3785,7 @@ def defer_background_model(item, kind, error):
 
 
 def background_group_decision(inbox, chat, item, settings):
+    started = time.monotonic()
     try:
         eligible = bool(classify_group_request(settings["reply"], settings["group"]["triggerRule"],
                                                item["message"])["eligible"])
@@ -3712,12 +3798,80 @@ def background_group_decision(inbox, chat, item, settings):
         if inbox is not BACKGROUND_INBOX or inbox["pending"].get(chat) is not item or "groupEligible" in item:
             return
         item.pop("groupDeciding", None)
-        if failure and not item.get("replyCustomerId") and defer_background_model(item, "group", failure):
+        if failure:
+            if not defer_background_model(item, "group", failure):
+                item["groupRetries"] = 0
+                item["groupRetryAt"] = time.monotonic() + BACKGROUND_CONVERSATION_COOLDOWN
+            cause = failure.__cause__ or failure
+            reason = ("group-decision-timeout" if isinstance(cause, (TimeoutError, subprocess.TimeoutExpired)) else
+                      "group-decision-http-error" if isinstance(cause, urllib.error.HTTPError) else
+                      "group-decision-connection-error" if isinstance(cause, urllib.error.URLError) else
+                      "group-decision-other-error")
+            app_diagnostic(reason, elapsed_ms=int((time.monotonic() - started) * 1000), event_id=item.get("eventId"))
+            app_diagnostic("group-error", event_id=item.get("eventId"))
+            report_automation_status({"kind": "group", "state": "error"})
             return
         item["groupEligible"] = eligible
-        app_diagnostic("group-error" if failure else "group-eligible" if eligible else "group-ineligible")
-        if failure:
-            report_automation_status({"kind": "group", "state": "error"})
+        app_diagnostic("group-eligible" if eligible else "group-ineligible",
+                       elapsed_ms=int((time.monotonic() - started) * 1000), event_id=item.get("eventId"))
+
+
+def background_group_verify_existing(inbox, chat, item, profile):
+    started = time.monotonic()
+    result = {"status": "unavailable"}
+    try:
+        selection = {"mode": "group-existing", "owner": profile, "customer": item["groupCustomer"]["id"],
+                     "adviser": item["groupAdviser"]["id"]}
+        command = [str(CLI_PYTHON), str(ROOT / "style_history.py"), str(active_reader_config())]
+        with CLI_LOCK:
+            child = run_local(command, 15, json.dumps(selection, ensure_ascii=False))
+        if child.returncode == 0:
+            value = json.loads(child.stdout)
+            if isinstance(value, dict) and value.get("status") in {"candidate", "not-found", "ambiguous", "unavailable"}:
+                result = value
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        BACKGROUND_GROUP_VERIFY_LOCK.release()
+    with BACKGROUND_LOCK:
+        if inbox is not BACKGROUND_INBOX or inbox["pending"].get(chat) is not item:
+            return
+        item.pop("groupLookupRunning", None)
+        item["groupLookupStatus"] = result["status"]
+        item["groupLookupRetryAt"] = time.monotonic() + BACKGROUND_CONVERSATION_COOLDOWN
+        app_diagnostic("group-lookup-" + result["status"], elapsed_ms=int((time.monotonic() - started) * 1000),
+                       event_id=item.get("eventId"))
+
+
+def background_check_saved_group_id(inbox, chat, item, profile, group_id, customer, adviser):
+    started = time.monotonic()
+    try:
+        result = read_group_identity({"mode": "group-id-check", "owner": profile, "groupId": group_id,
+                                      "customer": customer, "adviser": adviser, "inviteCheck": True})
+        status = result.get("status") if isinstance(result, dict) else None
+        if status not in {"present", "not-found"}:
+            status = "unavailable"
+    except Exception:
+        status, result = "unavailable", {}
+    finally:
+        BACKGROUND_GROUP_VERIFY_LOCK.release()
+    app_diagnostic("group-record-id-" + status, elapsed_ms=int((time.monotonic() - started) * 1000),
+                   event_id=item.get("eventId"))
+    members = result.get("members") if isinstance(result, dict) else None
+    if status == "present" and isinstance(members, dict) and all(type(members.get(k)) is bool for k in ("owner", "customer", "adviser")):
+        if all(members.values()):
+            app_diagnostic("group-record-members-complete", event_id=item.get("eventId"))
+        for role in ("owner", "customer", "adviser"):
+            if not members[role]:
+                app_diagnostic("group-record-" + role + "-missing", event_id=item.get("eventId"))
+    else:
+        app_diagnostic("group-record-members-unavailable", event_id=item.get("eventId"))
+    with BACKGROUND_LOCK:
+        if inbox is BACKGROUND_INBOX and inbox["pending"].get(chat) is item:
+            item["savedGroupIdCheck"] = status
+            item["savedGroupCheck"] = result
+            item["savedGroupId"] = group_id
+            item.pop("savedGroupIdCheckRunning", None)
 
 
 def background_action(inbox, settings):
@@ -3735,60 +3889,32 @@ def background_action(inbox, settings):
         if max(item.get("groupRetryAt", 0), item.get("replyRetryAt", 0), deferred) > time.monotonic():
             continue
         group_id = item.get("groupCustomerId")
-        judged = False
         if group_id and "groupEligible" not in item:
-            with closing(database()) as connection:
-                exists = existing_group_job(connection, group_id, item["formerGroupId"])
-            eligible = False
-            if not exists and settings["reply"]["enabled"]:
-                with BACKGROUND_LOCK:
-                    if (inbox is not BACKGROUND_INBOX or pending.get(chat) is not item
-                            or request_account() is not ACTIVE_ACCOUNT):
-                        continue
-                    if AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set() or WORKBENCH_EXIT.is_set():
-                        return None
-                    if "groupEligible" not in item:
-                        now = time.monotonic()
-                        deadline = item.setdefault("groupDeadline", now + BACKGROUND_GROUP_REPLY_WAIT)
-                        if item.get("replyCustomerId") and now >= deadline:
-                            item["groupEligible"] = False
-                        else:
-                            if not item.get("groupDeciding") and BACKGROUND_GROUP_MODEL_LOCK.acquire(blocking=False):
-                                item["groupDeciding"] = True
-                                item["groupDeadline"] = now + BACKGROUND_GROUP_MODEL_TIMEOUT
-                                worker = threading.Thread(target=copy_context().run,
-                                    args=(background_group_decision, inbox, chat, item, settings), daemon=True)
-                                try:
-                                    worker.start()
-                                except RuntimeError:
-                                    item.pop("groupDeciding", None)
-                                    BACKGROUND_GROUP_MODEL_LOCK.release()
-                            continue
-                exists = True
-            if not exists:
-                with BACKGROUND_LOCK:
-                    if (inbox is not BACKGROUND_INBOX or request_account() is not ACTIVE_ACCOUNT
-                            or pending.get(chat) is not item):
-                        continue
-                    if AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set() or WORKBENCH_EXIT.is_set():
-                        return None
-                    item["dispatched"] = True
-                    report_automation_status({"kind": "group", "state": "analyzing"})
-                judged = True
-                try:
-                    eligible = classify_group_request(settings["reply"], settings["group"]["triggerRule"],
-                                                      item["message"])["eligible"]
-                except AppError as error:
-                    with BACKGROUND_LOCK:
-                        if pending.get(chat) is item and defer_background_model(item, "group", error):
-                            return None
-                    report_automation_status({"kind": "group", "state": "error"})
             with BACKGROUND_LOCK:
-                item.setdefault("groupEligible", eligible)
+                if (inbox is not BACKGROUND_INBOX or pending.get(chat) is not item
+                        or request_account() is not ACTIVE_ACCOUNT):
+                    continue
+                if (not settings["reply"]["enabled"] or AUTOMATION_PAUSED.is_set()
+                        or MOMENTS_DESKTOP_REQUESTED.is_set() or WORKBENCH_EXIT.is_set()):
+                    return None
+                if "groupEligible" not in item:
+                    now = time.monotonic()
+                    if item.get("groupDeciding") and now >= item.get("groupDeadline", float("inf")):
+                        report_automation_status({"kind": "group", "state": "error"})
+                    if not item.get("groupDeciding") and BACKGROUND_GROUP_MODEL_LOCK.acquire(blocking=False):
+                        item["groupDeciding"] = True
+                        item["groupDeadline"] = now + BACKGROUND_GROUP_MODEL_TIMEOUT
+                        app_diagnostic("group-decision-started", event_id=item.get("eventId"))
+                        worker = threading.Thread(target=copy_context().run,
+                            args=(background_group_decision, inbox, chat, item, settings), daemon=True)
+                        try:
+                            worker.start()
+                        except RuntimeError:
+                            item.pop("groupDeciding", None)
+                            BACKGROUND_GROUP_MODEL_LOCK.release()
+                    continue
         with BACKGROUND_LOCK:
             if inbox is not BACKGROUND_INBOX or pending.get(chat) is not item:
-                if judged:
-                    return None
                 continue
             if item.get("groupEligible"):
                 with closing(database()) as connection:
@@ -3796,8 +3922,69 @@ def background_action(inbox, settings):
                 if not existing:
                     item["dispatched"] = True
                     inbox["activeChat"] = chat
-                    app_diagnostic("dispatch-group")
+                    app_diagnostic("dispatch-group", event_id=item.get("eventId"))
                     return item.copy()
+                if existing["state"] in ("creating", "uncertain", "reserved"):
+                    if not item.get("groupUnconfirmedReported"):
+                        app_diagnostic("group-existing-unconfirmed", event_id=item.get("eventId"))
+                        item["groupUnconfirmedReported"] = True
+                    if (not item.get("groupLookupRunning") and item.get("groupLookupRetryAt", 0) <= time.monotonic()
+                            and BACKGROUND_GROUP_VERIFY_LOCK.acquire(blocking=False)):
+                        item["groupLookupRunning"] = True
+                        app_diagnostic("group-lookup-started", event_id=item.get("eventId"))
+                        worker = threading.Thread(target=copy_context().run,
+                            args=(background_group_verify_existing, inbox, chat, item, history_profile()), daemon=True)
+                        try:
+                            worker.start()
+                        except RuntimeError:
+                            item.pop("groupLookupRunning", None)
+                            BACKGROUND_GROUP_VERIFY_LOCK.release()
+                    report_automation_status({"kind": "group", "state": "error"})
+                    return None
+                if existing["state"] == "completed":
+                    with closing(database()) as connection:
+                        saved = connection.execute(
+                            "SELECT group_candidate,customer_id,adviser_id FROM group_attempts WHERE receipt_id=? "
+                            "AND state='completed' AND identity_status='candidate' AND group_candidate IS NOT NULL "
+                            "ORDER BY id DESC LIMIT 1", (existing["id"],)).fetchone()
+                    if saved and saved["adviser_id"] == item["groupAdviser"]["id"]:
+                        if "savedGroupCheck" not in item:
+                            if not item.get("savedGroupIdCheckRunning") and BACKGROUND_GROUP_VERIFY_LOCK.acquire(blocking=False):
+                                item["savedGroupIdCheckRunning"] = True
+                                app_diagnostic("group-record-id-started", event_id=item.get("eventId"))
+                                worker = threading.Thread(target=copy_context().run,
+                                    args=(background_check_saved_group_id, inbox, chat, item, history_profile(),
+                                          saved["group_candidate"], saved["customer_id"], saved["adviser_id"]), daemon=True)
+                                try:
+                                    worker.start()
+                                except RuntimeError:
+                                    item.pop("savedGroupIdCheckRunning", None)
+                                    BACKGROUND_GROUP_VERIFY_LOCK.release()
+                            return None
+                        check = item["savedGroupCheck"]
+                        if (check.get("inviteSafe") is True and check.get("customerName") == item["groupCustomer"]["name"]
+                                and check.get("customerAlias", "").casefold() == item["groupCustomer"]["alias"].casefold()):
+                            with closing(database()) as connection:
+                                previous = connection.execute(
+                                    "SELECT state FROM group_invitations WHERE group_id=? AND customer_id=?",
+                                    (saved["group_candidate"], saved["customer_id"])).fetchone()
+                            if not previous or previous["state"] in ("notStarted", "completed"):
+                                item["groupReinvite"] = {"groupId": saved["group_candidate"],
+                                                         "groupName": check["groupName"],
+                                                         "receipt": existing["id"]}
+                                item["dispatched"] = True
+                                inbox["activeChat"] = chat
+                                app_diagnostic("group-invite-dispatched", event_id=item.get("eventId"))
+                                return item.copy()
+                            app_diagnostic("group-invite-previous-unconfirmed", event_id=item.get("eventId"))
+                        elif check.get("membersVerified") is True:
+                            app_diagnostic("group-invite-already-present", event_id=item.get("eventId"))
+                        else:
+                            app_diagnostic("group-invite-identity-unsafe", event_id=item.get("eventId"))
+                    elif saved:
+                        app_diagnostic("group-record-adviser-changed", event_id=item.get("eventId"))
+                    else:
+                        app_diagnostic("group-record-id-unrecorded", event_id=item.get("eventId"))
                 item["groupEligible"] = False
             if item.get("replyCustomerId"):
                 with closing(database()) as connection:
@@ -3808,7 +3995,7 @@ def background_action(inbox, settings):
                     inbox["activeChat"] = chat
                     if group_id and item.get("groupEligible") is False:
                         finish_group_idle_status()
-                    app_diagnostic("dispatch-reply")
+                    app_diagnostic("dispatch-reply", event_id=item.get("eventId"))
                     return item | {"groupCustomerId": None}
             forget_background_message(history_profile(), chat, item["eventId"])
             del pending[chat]
@@ -3841,16 +4028,19 @@ def pending_held_reply(revision, profile, sessions, targets, deferred):
     return None
 
 
-def background_sessions(since):
-    limit = 200
-    while True:
-        rows = wechat_cli("sessions", "--limit", limit, "--format", "json", timeout=12)
-        if not isinstance(rows, list):
-            raise AppError("后台接收暂时无法读取会话。", 503)
-        if (len(rows) < limit or any(isinstance(row, dict) and type(row.get("timestamp")) is int
-                                    and row["timestamp"] < since for row in rows)):
-            return rows
-        limit *= 2
+def background_sessions(targets, profile, test_name=""):
+    selection = {"mode": "background-sessions", "owner": profile, "targets": targets, "testName": test_name}
+    command = [str(CLI_PYTHON), str(ROOT / "style_history.py"), str(active_reader_config())]
+    try:
+        with CLI_LOCK:
+            result = run_local(command, 15, json.dumps(selection, ensure_ascii=False))
+        if result.returncode == 0:
+            rows = json.loads(result.stdout)
+            if isinstance(rows, list):
+                return rows
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    raise AppError("后台接收暂时无法读取已配置联系人的会话。", 503)
 
 
 def forget_background_message(profile, chat, event=None):
@@ -3872,8 +4062,7 @@ def collect_background_messages(inbox):
         if not (reply_ready or group_ready):
             return None
         revision = automation_revision(settings, catalog)
-        # Group automation uses the same configured contact scope as auto-reply,
-        # even when only group automation is currently enabled.
+        # Group automation uses the same configured contact scope as auto-reply.
         reply_ids, reply_aliases, reply_owners = background_contact_index(targets)
         waiting_for_test_contact = reply_ready and not targets and test_contact_waiting(reply)
         routes = ({group_name_key(route["name"]): route["adviser"] for route in group["adviserRoutes"]}
@@ -3901,8 +4090,7 @@ def collect_background_messages(inbox):
         with closing(database()) as connection:
             saved_events = {row["chat"]: (row["stamp"], row["event_id"]) for row in connection.execute(
                 "SELECT chat, stamp, event_id FROM background_pending WHERE profile=?", (profile,))}
-        since = min([now if first else inbox["started"], *(row[0] for row in saved_events.values())])
-        sessions = background_sessions(since)
+        sessions = background_sessions(targets, profile, reply["testContactName"] if waiting_for_test_contact else "")
         if first:
             legacy_revision = automation_revision(settings, catalog, legacy=True)
             with closing(database()) as connection, connection:
@@ -4061,7 +4249,8 @@ def collect_background_messages(inbox):
                     if group_id and resuming:
                         item["groupEligible"] = True
                     pending[chat] = item
-                    app_diagnostic("queued-both" if group_id and reply_id else "queued-group" if group_id else "queued-reply")
+                    app_diagnostic("queued-both" if group_id and reply_id else "queued-group" if group_id else "queued-reply",
+                                   event_id=event)
         with BACKGROUND_LOCK:
             inbox.pop("needsScan", None)
 
@@ -4235,6 +4424,48 @@ def group_plan_receipt(revision, event, customer):
     return hashlib.sha256(f"group\n{revision}\n{event}\n{customer}".encode()).hexdigest()[:32]
 
 
+def read_group_identity(selection):
+    command = [str(CLI_PYTHON), str(ROOT / "style_history.py"), str(active_reader_config())]
+    try:
+        with CLI_LOCK:
+            result = run_local(command, 15, json.dumps(selection, ensure_ascii=False))
+        value = json.loads(result.stdout) if result.returncode == 0 else None
+        if isinstance(value, dict):
+            return value
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return {"status": "unavailable"}
+
+
+def capture_group_id(attempt_id, receipt, owner, customer, adviser, name, baseline, event_id):
+    app_diagnostic("group-id-started", event_id=event_id)
+    result = {"status": "unavailable"}
+    for attempt in range(3):
+        if attempt:
+            threading.Event().wait(2)
+        if request_account() is not ACTIVE_ACCOUNT or WORKBENCH_EXIT.is_set():
+            return
+        result = read_group_identity({"mode": "group-identity", "owner": owner, "customer": customer,
+                                      "adviser": adviser, "receipt": receipt, "groupName": name,
+                                      "baseline": baseline})
+        if result.get("status") in {"candidate", "ambiguous", "preexisting"}:
+            break
+    status = result.get("status")
+    if status not in {"candidate", "ambiguous", "preexisting"}:
+        status = "unavailable"
+    candidate = result.get("groupId") if status == "candidate" else None
+    if status == "candidate" and (not isinstance(candidate, str) or not candidate.endswith("@chatroom")
+                                  or candidate in baseline):
+        candidate, status = None, "unavailable"
+    if request_account() is ACTIVE_ACCOUNT:
+        with closing(database()) as connection, connection:
+            connection.execute("UPDATE group_attempts SET identity_status=?,group_candidate=?,updated_at=? "
+                               "WHERE id=? AND receipt_id=? AND state='completed' AND actual_group_name=?",
+                               (status, candidate, datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                                attempt_id, receipt, name))
+    app_diagnostic("group-id-" + status, event_id=event_id)
+
+
 def build_group_plan(value):
     if AUTOMATION_PAUSED.is_set():
         return {"plan": None}
@@ -4249,9 +4480,14 @@ def build_group_plan(value):
         item = pending_group(revision, value.get("eventId"), identifier)
         if item is None or item["message"] != message:
             return {"plan": None}
+        reinvite = item.get("groupReinvite")
+        if reinvite:
+            return {"plan": {"id": reinvite["receipt"], "groupName": reinvite["groupName"],
+                             "groupId": reinvite["groupId"], "mode": "reinvite", "welcome": group["welcome"],
+                             "adviserId": item["groupAdviser"]["id"]}}
     receipt = group_plan_receipt(revision, item["eventId"], identifier)
     base_name = " ".join(group["name"].replace("{客户}", item["groupCustomer"]["name"]).split())
-    group_name = f"{base_name[:24]}-{receipt[:6]}"
+    group_name = text_field(base_name, 160, "群名称", True)
     with BACKGROUND_LOCK, closing(database()) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         if (WORKBENCH_EXIT.is_set() or AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set()
@@ -4271,10 +4507,138 @@ def build_group_plan(value):
                      "adviserId": item["groupAdviser"]["id"]}}
 
 
+def begin_group_invitation(value):
+    customer = text_field(value.get("customerId", ""), 128, "客户编号", True)
+    revision = value.get("revision")
+    with BACKGROUND_LOCK:
+        item = pending_group(revision, value.get("eventId"), customer)
+        invite = dict(item.get("groupReinvite", {})) if item else {}
+        if not invite or invite.get("receipt") != value.get("id") or invite.get("groupId") != value.get("groupId"):
+            return {"allowed": False}
+        adviser = item["groupAdviser"]["id"]
+        expected_name = item["groupCustomer"]["name"]
+        expected_alias = item["groupCustomer"]["alias"]
+    result = read_group_identity({"mode": "group-id-check", "owner": history_profile(),
+                                  "groupId": invite["groupId"], "customer": customer,
+                                  "adviser": adviser, "inviteCheck": True})
+    if (result.get("inviteSafe") is not True or result.get("groupName") != invite["groupName"]
+            or result.get("customerName") != expected_name
+            or result.get("customerAlias", "").casefold() != expected_alias.casefold()):
+        app_diagnostic("group-invite-start-denied-identity", event_id=value.get("eventId"))
+        return {"allowed": False}
+    with BACKGROUND_LOCK, closing(database()) as connection, connection:
+        settings = read_settings()
+        if (AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set()
+                or BACKGROUND_INBOX.get("readError") or BACKGROUND_INBOX.get("needsScan")
+                or STATUS_CACHE[1].get("connectionChecking", True)
+                or request_account() is not ACTIVE_ACCOUNT or not settings["group"]["enabled"]
+                or automation_revision(settings) != revision
+                or pending_group(revision, value.get("eventId"), customer) is not item):
+            app_diagnostic("group-invite-start-denied-state", event_id=value.get("eventId"))
+            return {"allowed": False}
+        cursor = connection.execute(
+            "INSERT INTO group_invitations VALUES (?,?,?,'uncertain',?) "
+            "ON CONFLICT(group_id,customer_id) DO UPDATE SET event_id=excluded.event_id,"
+            "state='uncertain',updated_at=excluded.updated_at WHERE state IN ('notStarted','completed')",
+            (invite["groupId"], customer, item["eventId"], datetime.now(timezone.utc).isoformat(timespec="milliseconds")))
+        if cursor.rowcount:
+            app_diagnostic("group-invite-started", event_id=item["eventId"])
+        return {"allowed": bool(cursor.rowcount)}
+
+
+def finish_group_invitation(value):
+    customer = text_field(value.get("customerId", ""), 128, "客户编号", True)
+    group_id = text_field(value.get("groupId", ""), 160, "群编号", True)
+    event = text_field(value.get("eventId", ""), 128, "消息编号", True)
+    state = value.get("state")
+    if state not in ("notStarted", "uncertain", "check"):
+        raise AppError("群邀请状态无效。")
+    with BACKGROUND_LOCK:
+        item = pending_group(value.get("revision"), event, customer)
+        invite = item.get("groupReinvite") if item else None
+        if not invite or invite.get("groupId") != group_id or invite.get("receipt") != value.get("id"):
+            return {"confirmed": False}
+        adviser = item["groupAdviser"]["id"]
+    confirmed = False
+    if state == "check":
+        result = read_group_identity({"mode": "group-id-check", "owner": history_profile(),
+                                      "groupId": group_id, "customer": customer, "adviser": adviser})
+        confirmed = result.get("status") == "present" and result.get("membersVerified") is True
+        state = "completed" if confirmed else "uncertain"
+    with closing(database()) as connection, connection:
+        connection.execute("UPDATE group_invitations SET state=?,updated_at=? "
+                           "WHERE group_id=? AND customer_id=? AND event_id=? AND state='uncertain'",
+                           (state, datetime.now(timezone.utc).isoformat(timespec="milliseconds"), group_id, customer, event))
+    with BACKGROUND_LOCK:
+        if pending_group(value.get("revision"), event, customer) is item:
+            item["groupInviteFailed"] = not confirmed
+    app_diagnostic("group-invite-confirmed" if confirmed else
+                   "group-invite-not-started" if state == "notStarted" else "group-invite-unconfirmed", event_id=event)
+    return {"confirmed": confirmed}
+
+
+def begin_reinvite_welcome(value):
+    customer = text_field(value.get("customerId", ""), 128, "客户编号", True)
+    event = text_field(value.get("eventId", ""), 128, "消息编号", True)
+    revision = value.get("revision")
+    with BACKGROUND_LOCK:
+        item = pending_group(revision, event, customer)
+        invite = dict(item.get("groupReinvite", {})) if item else {}
+        if not invite or invite.get("receipt") != value.get("id") or invite.get("groupId") != value.get("groupId"):
+            return {"allowed": False}
+        adviser = item["groupAdviser"]["id"]
+    result = read_group_identity({"mode": "group-id-check", "owner": history_profile(),
+                                  "groupId": invite["groupId"], "customer": customer,
+                                  "adviser": adviser, "inviteCheck": True})
+    if (result.get("status") != "present" or result.get("membersVerified") is not True
+            or result.get("groupNameUnique") is not True or result.get("groupName") != invite["groupName"]):
+        app_diagnostic("group-reinvite-welcome-denied", event_id=event)
+        return {"allowed": False}
+    with BACKGROUND_LOCK, closing(database()) as connection, connection:
+        settings = read_settings()
+        if (AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set()
+                or request_account() is not ACTIVE_ACCOUNT or not settings["group"]["enabled"]
+                or automation_revision(settings) != revision or pending_group(revision, event, customer) is not item):
+            app_diagnostic("group-reinvite-welcome-denied", event_id=event)
+            return {"allowed": False}
+        connection.execute("BEGIN IMMEDIATE")
+        invitation = connection.execute("SELECT 1 FROM group_invitations WHERE group_id=? AND customer_id=? "
+                                        "AND event_id=? AND state='completed'", (invite["groupId"], customer, event)).fetchone()
+        if not invitation:
+            return {"allowed": False}
+        inserted = connection.execute("INSERT OR IGNORE INTO group_invitation_welcomes VALUES (?,?,?,'uncertain',?)",
+            (event, invite["groupId"], customer, datetime.now(timezone.utc).isoformat(timespec="milliseconds"))).rowcount
+    if inserted:
+        app_diagnostic("group-reinvite-welcome-started", event_id=event)
+    return {"allowed": bool(inserted)}
+
+
+def finish_reinvite_welcome(value):
+    event = text_field(value.get("eventId", ""), 128, "消息编号", True)
+    group_id = text_field(value.get("groupId", ""), 160, "群编号", True)
+    customer = text_field(value.get("customerId", ""), 128, "客户编号", True)
+    state = value.get("state")
+    if state not in ("sent", "uncertain"):
+        raise AppError("群欢迎语状态无效。")
+    with closing(database()) as connection, connection:
+        updated = connection.execute("UPDATE group_invitation_welcomes SET state=?,updated_at=? "
+            "WHERE event_id=? AND group_id=? AND customer_id=? AND state='uncertain'",
+            (state, datetime.now(timezone.utc).isoformat(timespec="milliseconds"), event, group_id, customer)).rowcount
+    if updated:
+        app_diagnostic("group-reinvite-welcome-" + ("sent" if state == "sent" else "unconfirmed"), event_id=event)
+    return {"ok": bool(updated)}
+
+
 def begin_group_creation(value):
     receipt = text_field(value.get("id", ""), 40, "建群回执", True)
     customer = text_field(value.get("customerId", ""), 128, "客户编号", True)
     revision = value.get("revision")
+    profile = history_profile()
+    snapshot = read_group_identity({"mode": "group-snapshot", "owner": profile}) if profile else {}
+    baseline = snapshot.get("groupIds") if snapshot.get("status") == "ready" else None
+    if (not isinstance(baseline, list) or len(baseline) > 20000
+            or any(not isinstance(item, str) or not item.endswith("@chatroom") for item in baseline)):
+        baseline = None
     with BACKGROUND_LOCK, closing(database()) as connection, connection:
         settings = read_settings()
         if (WORKBENCH_EXIT.is_set() or AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set()
@@ -4288,6 +4652,15 @@ def begin_group_creation(value):
             return {"allowed": False}
         claimed = connection.execute(
             "UPDATE group_jobs SET state='creating' WHERE id=? AND customer_id=? AND state='prepared'", (receipt, customer))
+        if claimed.rowcount:
+            timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+            connection.execute("INSERT INTO group_attempts "
+                               "(receipt_id,customer_id,adviser_id,started_at,updated_at,state,baseline,event_id) "
+                               "VALUES (?,?,?,?,?,?,?,?)",
+                               (receipt, customer, item["groupAdviser"]["id"], timestamp, timestamp, "authorized",
+                                json.dumps(baseline) if baseline is not None else None, item["eventId"]))
+            app_diagnostic("group-snapshot-ready" if baseline is not None else "group-snapshot-unavailable",
+                           event_id=item["eventId"])
         return {"allowed": bool(claimed.rowcount)}
 
 
@@ -4314,11 +4687,12 @@ def finish_group_plan(value):
             "kind": "group", "status": "success", "receiptId": receipt, "groupName": reported_name,
             "members": names, "completedAt": value.get("completedAt"),
         })
+    capture = None
     with closing(database()) as connection, connection:
         if state == "cancelled":
-            connection.execute("DELETE FROM group_jobs WHERE id=? AND state IN ('prepared', 'reserved')", (receipt,))
+            changed = connection.execute("DELETE FROM group_jobs WHERE id=? AND state IN ('prepared', 'reserved')", (receipt,))
         elif state == "notStarted":
-            connection.execute("DELETE FROM group_jobs WHERE id=? AND state='creating'", (receipt,))
+            changed = connection.execute("DELETE FROM group_jobs WHERE id=? AND state='creating'", (receipt,))
         elif state in ("welcomed", "completed", "welcomeFailed", "renameFailed"):
             if state == "completed" and value.get("actualGroupName") is not None and value["actualGroupName"] != row["group_name"]:
                 raise AppError("微信显示的群名与本次设置不一致。", 409)
@@ -4334,11 +4708,35 @@ def finish_group_plan(value):
             if updated.rowcount and state == "completed" and value.get("actualGroupName") is not None:
                 connection.execute("UPDATE operation_records SET details=json_set(details, '$.groupName', ?) "
                                    "WHERE kind='group' AND receipt_id=?", (row["group_name"], receipt))
+            changed = updated
         else:
             changed = connection.execute("UPDATE group_jobs SET state=? WHERE id=? AND state IN ('creating', 'reserved')",
                                          (state, receipt))
             if changed.rowcount and state == "uncertain":
                 record_unconfirmed(connection, "group", receipt, {"groupName": row["group_name"], "members": []})
+        if changed.rowcount:
+            actual_name = value.get("actualGroupName") if state in ("created", "completed") else None
+            if actual_name is not None:
+                actual_name = text_field(actual_name, 160, "实际群名称", True)
+            connection.execute(
+                "UPDATE group_attempts SET state=?, updated_at=?, actual_group_name=COALESCE(?,actual_group_name) "
+                "WHERE id=(SELECT MAX(id) FROM group_attempts WHERE receipt_id=?)",
+                (state, datetime.now(timezone.utc).isoformat(timespec="milliseconds"), actual_name, receipt))
+            if state == "completed" and actual_name is not None:
+                attempt = connection.execute("SELECT id,customer_id,adviser_id,baseline,event_id FROM group_attempts "
+                                             "WHERE receipt_id=? ORDER BY id DESC LIMIT 1", (receipt,)).fetchone()
+                if attempt and attempt["baseline"] is not None:
+                    try:
+                        baseline = json.loads(attempt["baseline"])
+                    except ValueError:
+                        baseline = None
+                    if isinstance(baseline, list):
+                        capture = (attempt["id"], receipt, history_profile(), attempt["customer_id"],
+                                   attempt["adviser_id"], actual_name, baseline, attempt["event_id"])
+                else:
+                    app_diagnostic("group-id-unavailable", event_id=attempt["event_id"] if attempt else None)
+    if capture:
+        threading.Thread(target=copy_context().run, args=(capture_group_id, *capture), daemon=True).start()
     return {"ok": True}
 
 
@@ -4391,6 +4789,42 @@ def resume_held_reply(event, identifier, revision, recipient):
     return {"plan": {"id": event, "text": REPLY_LOOKUP_FALLBACK}}
 
 
+def confirmed_reply_group(chat, former_id):
+    """Only offer a group handoff for a recorded creation with the expected people in that ID."""
+    with closing(database()) as connection:
+        job = existing_group_job(connection, chat, former_id)
+        if not job or job["state"] != "completed":
+            return False
+        attempt = connection.execute(
+            "SELECT customer_id,adviser_id,group_candidate FROM group_attempts "
+            "WHERE receipt_id=? AND state='completed' AND identity_status='candidate' "
+            "AND group_candidate IS NOT NULL ORDER BY id DESC LIMIT 1", (job["id"],)).fetchone()
+    owner = history_profile()
+    if not attempt or not owner:
+        return False
+    try:
+        result = read_group_identity({"mode": "group-id-check", "owner": owner,
+                                      "groupId": attempt["group_candidate"], "customer": attempt["customer_id"],
+                                      "adviser": attempt["adviser_id"]})
+        confirmed = isinstance(result, dict) and result.get("status") == "present" and result.get("membersVerified") is True
+    except (AppError, OSError, ValueError):
+        confirmed = False
+    if not confirmed:
+        app_diagnostic("plan-group-context-unverified")
+    else:
+        # A submitted invitation can succeed even if the UI fails afterwards.
+        # Resolve that reservation only after the recorded group ID and all members match.
+        with closing(database()) as connection, connection:
+            resolved = connection.execute(
+                "UPDATE group_invitations SET state='completed',updated_at=? "
+                "WHERE group_id=? AND customer_id=? AND state='uncertain'",
+                (datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                 attempt["group_candidate"], attempt["customer_id"])).rowcount
+        if resolved:
+            app_diagnostic("group-invite-reconciled")
+    return confirmed
+
+
 def build_reply_plan(value):
     app_diagnostic("plan-started")
     if AUTOMATION_PAUSED.is_set():
@@ -4417,6 +4851,7 @@ def build_reply_plan(value):
         if item is None or item["message"] != message:
             app_diagnostic("plan-pending-changed")
             return {"plan": None}
+        chat = next((key for key, value in BACKGROUND_INBOX["pending"].items() if value is item), None)
     with closing(database()) as connection:
         saved = connection.execute("SELECT recipient, text, state, revision FROM reply_jobs WHERE id=?", (event,)).fetchone()
     if saved and (saved["state"] != "ready" or saved["revision"] == revision):
@@ -4433,6 +4868,9 @@ def build_reply_plan(value):
         elif reply["baseUrl"] and reply["model"]:
             app_diagnostic("plan-model")
             conversation = item["conversation"]
+            group_confirmed = bool(chat and confirmed_reply_group(chat, item.get("formerGroupId") or identifier))
+            if group_confirmed:
+                app_diagnostic("plan-group-context-confirmed", event_id=event)
             app_diagnostic("plan-context-present" if conversation else "plan-context-empty")
             refs = reply_references(message, conversation)
             app_diagnostic("plan-references-found" if refs else "plan-references-empty")
@@ -4446,8 +4884,15 @@ def build_reply_plan(value):
                     REPLY_LOOKUPS.add(event)
                     lookup_registered = True
             try:
-                answer, _, image = model_reply(reply, message, refs, preview=False, conversation=conversation)
+                kwargs = {"conversation": conversation}
+                if group_confirmed:
+                    kwargs["group_confirmed"] = True
+                elif item.get("groupInviteFailed"):
+                    kwargs["group_invite_failed"] = True
+                answer, _, image = model_reply(reply, message, refs, preview=False, **kwargs)
                 answer = text_field(answer, 1600, "自动回复正文", True)
+                if item.get("groupInviteFailed") and not group_confirmed:
+                    answer = qualify_failed_group_invitation(answer)
                 if image:
                     image_file = image["imageFile"]
             except AppError as error:
@@ -5392,6 +5837,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(build_group_plan(self.payload()))
             if method == "POST" and path == "/api/group-worker/group-start":
                 return self.reply(begin_group_creation(self.payload()))
+            if method == "POST" and path == "/api/group-worker/invite-start":
+                return self.reply(begin_group_invitation(self.payload()))
+            if method == "POST" and path == "/api/group-worker/invite-result":
+                return self.reply(finish_group_invitation(self.payload()))
+            if method == "POST" and path == "/api/group-worker/invite-welcome-start":
+                return self.reply(begin_reinvite_welcome(self.payload()))
+            if method == "POST" and path == "/api/group-worker/invite-welcome-result":
+                return self.reply(finish_reinvite_welcome(self.payload()))
             if method == "POST" and path == "/api/group-worker/result":
                 return self.reply(finish_group_plan(self.payload()))
             raise AppError("接口不存在。", 404)

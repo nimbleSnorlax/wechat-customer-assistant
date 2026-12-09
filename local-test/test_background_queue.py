@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,6 +17,31 @@ import server
 class BackgroundQueueTests(unittest.TestCase):
     owner = "fixture-owner"
     people = ("fixture-a", "fixture-b", "fixture-c", "fixture-d", "fixture-e", "fixture-f", "fixture-g", "fixture-h")
+
+    def test_reinvite_welcome_requires_verified_members_and_is_reserved_once(self):
+        self.configure(group=True)
+        item = {"groupReinvite": {"receipt": "receipt", "groupId": "10@chatroom", "groupName": "Group"},
+                "groupAdviser": {"id": "adviser"}}
+        payload = {"id": "receipt", "groupId": "10@chatroom", "customerId": "customer",
+                   "eventId": "event", "revision": self.revision}
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_invitations VALUES (?,?,?,?,?)",
+                       ("10@chatroom", "customer", "event", "completed", ""))
+        identity = {"status": "present", "membersVerified": True, "groupNameUnique": True, "groupName": "Group"}
+        with patch.object(server, "pending_group", return_value=item), \
+             patch.object(server, "request_account", return_value=self.account), \
+             patch.object(server, "read_group_identity", return_value=identity) as read:
+            read.return_value = identity | {"membersVerified": False}
+            self.assertFalse(server.begin_reinvite_welcome(payload)["allowed"])
+            read.return_value = identity | {"groupNameUnique": False}
+            self.assertFalse(server.begin_reinvite_welcome(payload)["allowed"])
+            read.return_value = identity
+            self.assertTrue(server.begin_reinvite_welcome(payload)["allowed"])
+            self.assertFalse(server.begin_reinvite_welcome(payload)["allowed"])
+            self.assertTrue(server.finish_reinvite_welcome(payload | {"state": "sent"})["ok"])
+            self.assertFalse(server.finish_reinvite_welcome(payload | {"state": "sent"})["ok"])
+        with closing(server.database()) as db:
+            self.assertEqual(db.execute("SELECT state FROM group_invitation_welcomes").fetchone()[0], "sent")
 
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
@@ -27,14 +53,16 @@ class BackgroundQueueTests(unittest.TestCase):
             STATUS_CACHE=(0, {"connectionChecking": False}), SDK_CHILD=None, GROUP_WORKER_TOKEN="fixture-worker",
             AUTOMATION_PAUSED=Event(), MOMENTS_DESKTOP_REQUESTED=Event(), WORKBENCH_EXIT=Event(),
             AUTOMATION_STATUS={}, REPLY_LOOKUPS=set(), BACKGROUND_LOCK=Lock(),
-            BACKGROUND_SCAN_LOCK=Lock(), BACKGROUND_DISPATCH_LOCK=Lock(),
+            BACKGROUND_SCAN_LOCK=Lock(), BACKGROUND_DISPATCH_LOCK=Lock(), BACKGROUND_GROUP_VERIFY_LOCK=Lock(),
         ))
         self.enterContext(patch.object(server, "reader_files_current", return_value=True))
         self.enterContext(patch.object(server, "history_private_contact", side_effect=self.contact))
         self.sessions = []
         self.messages = {}
         self.enterContext(patch.object(server, "wechat_cli", side_effect=lambda *args, **kwargs: self.sessions))
+        self.enterContext(patch.object(server, "background_sessions", side_effect=lambda *_: self.sessions))
         self.enterContext(patch.object(server, "read_background_texts", side_effect=self.verified_messages))
+        self.enterContext(patch.object(server, "read_group_identity", return_value={"status": "unavailable"}))
         self.model_reply = self.enterContext(patch.object(server, "model_reply", return_value=("Test answer", [], None)))
         self.classify = self.enterContext(patch.object(server, "classify_group_request", return_value={"eligible": True}))
         self.stamp = int(time.time())
@@ -69,6 +97,15 @@ class BackgroundQueueTests(unittest.TestCase):
     def next(self):
         return server.next_background_message(self.revision)
 
+    def group_next(self):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            item = self.next()
+            if item is not None:
+                return item
+            Event().wait(0.01)
+        self.fail("Group judgment did not finish")
+
     def ack(self, item):
         return server.update_background_message({"eventId": item["eventId"], "customerId": item["customerId"]})
 
@@ -78,8 +115,17 @@ class BackgroundQueueTests(unittest.TestCase):
     def reply_plan(self, item):
         return server.build_reply_plan(item | {"revision": self.revision, "customerId": item["replyCustomerId"]})
 
+    def test_group_enabled_without_classifier_does_not_bypass_group_decision(self):
+        self.configure(group=True)
+        settings = server.read_settings()
+        settings["reply"]["model"] = ""
+        reply_ready, group_ready = server.automation_readiness(
+            settings["reply"], settings["group"], settings["reply"]["targets"], {})
+        self.assertFalse(reply_ready)
+        self.assertFalse(group_ready)
+
     def test_idle_and_source_scanning_do_not_call_models(self):
-        self.configure(reply=None, group=True)
+        self.configure(group=True)
         self.receive(self.people[0], "From before automation started", seconds=-5)
         self.scan()
         self.scan()
@@ -89,7 +135,7 @@ class BackgroundQueueTests(unittest.TestCase):
         self.receive(self.people[1], "A verified new group request")
         self.scan()
         self.classify.assert_not_called()
-        self.assertEqual(self.next()["customerId"], self.people[1])
+        self.assertEqual(self.group_next()["customerId"], self.people[1])
         self.assertEqual(self.next()["customerId"], self.people[1])
         self.classify.assert_called_once()
 
@@ -126,15 +172,23 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual(self.next()["customerId"], self.people[0])
 
     def test_group_automation_uses_reply_contact_scope(self):
-        self.configure(reply=None, group=True)
+        self.configure(group=True)
         self.scan()
         self.receive("fixture-outside-scope", "Please create a group", seconds=1)
         self.receive(self.people[0], "Please create a group", seconds=2)
         self.scan()
         self.assertNotIn("fixture-outside-scope", self.inbox["pending"])
-        item = self.next()
+        item = self.group_next()
         self.assertEqual(item["groupCustomerId"], self.people[0])
-        self.assertIsNone(item["replyCustomerId"])
+        self.assertEqual(item["replyCustomerId"], self.people[0])
+
+    def test_disabled_auto_reply_cannot_trigger_group(self):
+        self.configure(reply=None, group=True)
+        self.scan()
+        self.receive(self.people[0], "Please create a group")
+        self.scan()
+        self.assertIsNone(self.next())
+        self.classify.assert_not_called()
 
     def test_sender_fallback_rechecks_the_latest_source_and_queued_event(self):
         self.configure()
@@ -324,7 +378,7 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertIsNone(server.BACKGROUND_RECOVERY)
 
     def test_unreadable_contacts_do_not_use_up_every_background_scan(self):
-        self.configure(reply=None, group=True)
+        self.configure(group=True)
         self.scan()
         for position, person in enumerate(self.people[:4], 1):
             self.receive(person, f"New request {position}", seconds=position)
@@ -337,7 +391,7 @@ class BackgroundQueueTests(unittest.TestCase):
         with patch.object(server, "history_private_contact", side_effect=contact):
             self.scan()
             self.scan()
-        self.assertEqual(self.next()["customerId"], self.people[3])
+        self.assertEqual(self.group_next()["customerId"], self.people[3])
 
     def test_reply_resolves_only_the_contact_for_the_current_message(self):
         self.configure()
@@ -359,13 +413,14 @@ class BackgroundQueueTests(unittest.TestCase):
                              [f"--detail={self.owner}", f"--detail={self.people[0]}"])
 
     def test_group_preparation_can_resume_without_creating_twice(self):
-        self.configure(reply=None, group=True)
+        self.configure(group=True)
         self.scan()
         chat = self.people[0]
         self.receive(chat, "Customer explicitly asks for a group")
         self.scan()
-        event = self.next() | {"revision": self.revision}
+        event = self.group_next() | {"revision": self.revision}
         plan = server.build_group_plan(event)["plan"]
+        self.assertEqual(plan["groupName"], server.read_settings()["group"]["name"].replace("{客户}", chat))
         self.assertEqual(server.build_group_plan(event)["plan"], plan)
         request = event | {"id": plan["id"]}
         server.MOMENTS_DESKTOP_REQUESTED.set()
@@ -381,31 +436,90 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertTrue(server.group_runtime()["groupMayFinish"])
         server.finish_group_plan(receipt | {"state": "welcomed"})
         server.finish_group_plan(receipt | {"state": "completed", "actualGroupName": plan["groupName"]})
+        with closing(server.database()) as db:
+            attempt = db.execute("SELECT customer_id, adviser_id, started_at, updated_at, state, actual_group_name "
+                                 "FROM group_attempts WHERE receipt_id=?", (plan["id"],)).fetchone()
+            self.assertEqual((attempt["customer_id"], attempt["adviser_id"], attempt["state"], attempt["actual_group_name"]),
+                             (chat, "fixture-adviser", "completed", plan["groupName"]))
+            self.assertTrue(attempt["started_at"] and attempt["updated_at"])
         log = server.operation_records("group", "")["items"]
         self.assertEqual([(record["groupName"], record["welcomeStatus"]) for record in log],
                          [(plan["groupName"], "completed")])
 
+    def test_group_preconfirmation_failure_retains_attempt_and_can_retry(self):
+        self.configure(group=True)
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "Create a group")
+        self.scan()
+        event = self.group_next() | {"revision": self.revision}
+        plan = server.build_group_plan(event)["plan"]
+        request = event | {"id": plan["id"]}
+        self.assertTrue(server.begin_group_creation(request)["allowed"])
+        server.finish_group_plan({"id": plan["id"], "state": "notStarted"})
+        with closing(server.database()) as db:
+            self.assertEqual(db.execute("SELECT state FROM group_attempts WHERE receipt_id=?", (plan["id"],)).fetchone()[0], "notStarted")
+            self.assertFalse(server.existing_group_job(db, chat, event["formerGroupId"]))
+        self.assertIsNotNone(server.build_group_plan(event)["plan"])
+        self.assertTrue(server.begin_group_creation(request)["allowed"])
+        server.finish_group_plan({"id": plan["id"], "state": "uncertain"})
+        with closing(server.database()) as db:
+            attempts = [row[0] for row in db.execute("SELECT state FROM group_attempts WHERE receipt_id=? ORDER BY id", (plan["id"],))]
+            self.assertEqual(attempts, ["notStarted", "uncertain"])
+            self.assertTrue(server.existing_group_job(db, chat, event["formerGroupId"]))
+
+    def test_completed_group_records_a_new_candidate_but_never_as_certain(self):
+        def reader(selection):
+            if selection["mode"] == "group-snapshot":
+                return {"status": "ready", "groupIds": ["old@chatroom"]}
+            self.assertEqual(selection["baseline"], ["old@chatroom"])
+            return {"status": "candidate", "groupId": "new@chatroom"}
+        server.read_group_identity.side_effect = reader
+        self.configure(group=True)
+        self.scan()
+        chat = self.people[0]
+        self.receive(chat, "Create a group")
+        self.scan()
+        event = self.group_next() | {"revision": self.revision}
+        plan = server.build_group_plan(event)["plan"]
+        self.assertTrue(server.begin_group_creation(event | {"id": plan["id"]})["allowed"])
+        receipt = {"id": plan["id"], "completedAt": "2026-12-04T10:00:00+00:00"}
+        server.finish_group_plan(receipt | {"state": "created", "members": ["Owner", "Customer", "Adviser"]})
+        server.finish_group_plan(receipt | {"state": "welcomed"})
+        server.finish_group_plan(receipt | {"state": "completed", "actualGroupName": plan["groupName"]})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with closing(server.database()) as db:
+                attempt = db.execute("SELECT baseline,identity_status,group_candidate FROM group_attempts "
+                                     "WHERE receipt_id=?", (plan["id"],)).fetchone()
+            if attempt["identity_status"]:
+                break
+            Event().wait(0.01)
+        self.assertEqual(json.loads(attempt["baseline"]), ["old@chatroom"])
+        self.assertEqual(attempt["identity_status"], "candidate")
+        self.assertEqual(attempt["group_candidate"], "new@chatroom")
+
     def test_group_prepared_for_an_old_message_cannot_start(self):
-        self.configure(reply=None, group=True)
+        self.configure(group=True)
         self.scan()
         chat = self.people[0]
         self.receive(chat, "The first group request")
         self.scan()
-        event = self.next() | {"revision": self.revision}
+        event = self.group_next() | {"revision": self.revision}
         plan = server.build_group_plan(event)["plan"]
         self.receive(chat, "Please use this newer detail", seconds=2)
         self.scan()
         self.assertFalse(server.begin_group_creation(event | {"id": plan["id"]})["allowed"])
-        replacement = server.build_group_plan(self.next() | {"revision": self.revision})["plan"]
+        replacement = server.build_group_plan(self.group_next() | {"revision": self.revision})["plan"]
         self.assertNotEqual(replacement["id"], plan["id"])
 
     def test_workbench_restart_recovers_only_a_verified_unstarted_group(self):
-        self.configure(reply=None, group=True)
+        self.configure(group=True)
         self.scan()
         chat = self.people[0]
         self.receive(chat, "Verified before restart")
         self.scan()
-        before = self.next() | {"revision": self.revision}
+        before = self.group_next() | {"revision": self.revision}
         plan = server.build_group_plan(before)["plan"]
         self.inbox = server.BACKGROUND_INBOX = {"revision": None, "started": 0, "seen": {}, "pending": {}}
         self.scan()
@@ -481,7 +595,7 @@ class BackgroundQueueTests(unittest.TestCase):
             self.assertFalse(server.begin_reply_delivery({"id": second_plan["id"], "revision": self.revision})["allowed"])
 
     def test_while_group_model_is_busy_new_messages_replace_only_their_own_chat(self):
-        self.configure(reply=None, group=True)
+        self.configure(group=True)
         self.scan()
         first, second = self.people[:2]
         self.receive(first, "Original request", seconds=1)
@@ -509,10 +623,10 @@ class BackgroundQueueTests(unittest.TestCase):
                 release.set()
             self.assertIsNone(deciding.result(timeout=2))
         self.classify.side_effect = None
-        current = self.next()
+        current = self.group_next()
         self.assertEqual(current["message"], "Latest request")
         self.ack(current)
-        self.assertEqual(self.next()["customerId"], second)
+        self.assertEqual(self.group_next()["customerId"], second)
 
     def test_new_message_during_reply_generation_discards_the_old_answer(self):
         self.configure(reply="model")
@@ -657,9 +771,7 @@ class BackgroundQueueTests(unittest.TestCase):
         self.receive(chat, "After 200 newer group sessions")
         self.sessions[:0] = [{"username": f"{index}@chatroom", "is_group": True, "timestamp": self.stamp + 2}
                             for index in range(200)]
-        with patch.object(server, "wechat_cli", side_effect=lambda _, __, limit, *args, **kwargs: self.sessions[:limit]) as cli:
-            self.scan()
-        self.assertEqual([call.args[2] for call in cli.call_args_list], [200, 400])
+        self.scan()
         self.assertEqual(self.next()["customerId"], chat)
 
     def test_slow_group_judgment_keeps_customer_order(self):
@@ -682,22 +794,53 @@ class BackgroundQueueTests(unittest.TestCase):
             try:
                 self.assertIsNone(self.next())
                 self.assertTrue(started.wait(2))
-                for customer in (first, second):
-                    if "groupDeadline" not in self.inbox["pending"][customer]:
-                        self.assertIsNone(self.next())
-                    deadline = self.inbox["pending"][customer]["groupDeadline"]
-                    with patch.object(server.time, "monotonic", return_value=deadline):
-                        action = self.next()
-                        self.assertIsNone(action["groupCustomerId"])
-                        self.assertEqual(action["replyCustomerId"], customer)
-                        self.assertIsNotNone(self.reply_plan(action)["plan"])
-                        self.ack(action)
+                deadline = self.inbox["pending"][first]["groupDeadline"]
+                with patch.object(server.time, "monotonic", return_value=deadline):
+                    self.assertIsNone(self.next())
+                    self.assertNotIn("groupEligible", self.inbox["pending"][first])
+                    self.assertIn(second, self.inbox["pending"])
             finally:
                 release.set()
                 finished = model_lock.acquire(timeout=2)
                 if finished:
                     model_lock.release()
                 self.assertTrue(finished)
+        result = self.group_next()
+        self.assertEqual(result["groupCustomerId"], first)
+        self.ack(result)
+
+    def test_failed_group_judgment_keeps_message_pending_instead_of_replying(self):
+        self.configure(group=True)
+        self.scan()
+        customer = self.people[0]
+        self.receive(customer, "Please arrange a group")
+        self.scan()
+        finished = Event()
+        def fail(*_):
+            try:
+                raise server.AppError("classification unavailable", 502)
+            finally:
+                finished.set()
+        self.classify.side_effect = fail
+        self.assertIsNone(self.next())
+        self.assertTrue(finished.wait(2))
+        with server.BACKGROUND_GROUP_MODEL_LOCK:
+            pass
+        self.assertIsNone(self.next())
+        self.assertNotIn("groupEligible", self.inbox["pending"][customer])
+        self.assertGreater(self.inbox["pending"][customer]["groupRetryAt"], time.monotonic())
+        self.model_reply.assert_not_called()
+
+    def test_group_ineligible_dispatches_reply(self):
+        self.configure(group=True)
+        self.scan()
+        self.classify.return_value = {"eligible": False}
+        customer = self.people[0]
+        self.receive(customer, "Hello")
+        self.scan()
+        item = self.group_next()
+        self.assertIsNone(item["groupCustomerId"])
+        self.assertEqual(item["replyCustomerId"], customer)
 
     def test_interrupted_send_and_group_leave_visible_records_without_automatic_repeat(self):
         self.configure()
@@ -724,6 +867,101 @@ class BackgroundQueueTests(unittest.TestCase):
         with closing(server.database()) as db:
             self.assertFalse(server.existing_group_job(db, customer, customer))
 
+    def test_existing_creation_checks_saved_id_and_never_creates_on_missing_cache_entry(self):
+        self.configure(group=True)
+        self.scan()
+        customer = self.people[0]
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_jobs VALUES ('receipt', ?, 'Project', 'completed')", (customer,))
+            db.execute("INSERT INTO group_attempts (receipt_id,customer_id,adviser_id,started_at,updated_at,state,"
+                       "identity_status,group_candidate) VALUES ('receipt',?,'fixture-adviser','now','now',"
+                       "'completed','candidate','100@chatroom')", (customer,))
+        server.read_group_identity.return_value = {"status": "not-found"}
+        self.receive(customer, "Please arrange a group")
+        self.scan()
+        item = self.inbox["pending"][customer]
+        result = self.group_next()
+        deadline = time.monotonic() + 3
+        while not item.get("savedGroupIdCheck") and time.monotonic() < deadline:
+            Event().wait(0.01)
+        self.assertEqual(item.get("savedGroupIdCheck"), "not-found")
+        server.read_group_identity.assert_called_with({"mode": "group-id-check", "owner": self.owner,
+                                                      "groupId": "100@chatroom", "customer": customer,
+                                                      "adviser": "fixture-adviser", "inviteCheck": True})
+        self.assertFalse(item["groupEligible"])
+        self.assertIsNone(result["groupCustomerId"])
+
+    def test_group_handoff_requires_saved_id_and_verified_members(self):
+        self.configure(reply="model", group=True)
+        self.scan()
+        customer = self.people[0]
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_jobs VALUES ('receipt', ?, 'Project', 'completed')", (customer,))
+            db.execute("INSERT INTO group_attempts (receipt_id,customer_id,adviser_id,started_at,updated_at,state,"
+                       "identity_status,group_candidate) VALUES ('receipt',?,'fixture-adviser','now','now',"
+                       "'completed','candidate','100@chatroom')", (customer,))
+        server.read_group_identity.return_value = {"status": "present", "membersVerified": True}
+        self.receive(customer, "How should I apply?")
+        self.scan()
+        item = self.group_next()
+        self.assertIsNotNone(self.reply_plan(item)["plan"])
+        self.assertTrue(self.model_reply.call_args.kwargs["group_confirmed"])
+        self.assertTrue(any(call.args[0].get("customer") == customer and
+                            call.args[0].get("adviser") == "fixture-adviser"
+                            for call in server.read_group_identity.call_args_list))
+        server.read_group_identity.return_value = {"status": "present", "membersVerified": False}
+        self.assertFalse(server.confirmed_reply_group(customer, customer))
+        server.read_group_identity.return_value = {"status": "not-found"}
+        self.assertFalse(server.confirmed_reply_group(customer, customer))
+
+    def test_left_customer_invites_recorded_group_once_and_confirms_members(self):
+        self.configure(group=True)
+        self.scan()
+        customer = self.people[0]
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_jobs VALUES ('receipt', ?, 'Project', 'completed')", (customer,))
+            db.execute("INSERT INTO group_attempts (receipt_id,customer_id,adviser_id,started_at,updated_at,state,"
+                       "identity_status,group_candidate) VALUES ('receipt',?,'fixture-adviser','now','now',"
+                       "'completed','candidate','100@chatroom')", (customer,))
+        server.read_group_identity.return_value = {
+            "status": "present", "membersVerified": False,
+            "members": {"owner": True, "customer": False, "adviser": True},
+            "inviteSafe": True, "groupName": "Project", "customerName": customer, "customerAlias": customer}
+        self.receive(customer, "Please arrange a group")
+        self.scan()
+        item = self.group_next()
+        self.assertEqual(item["groupReinvite"]["groupId"], "100@chatroom")
+        plan = server.build_group_plan(item | {"revision": self.revision})["plan"]
+        self.assertEqual(plan["mode"], "reinvite")
+        args = {"id": plan["id"], "groupId": plan["groupId"], "customerId": customer,
+                "eventId": item["eventId"], "revision": self.revision}
+        self.assertTrue(server.begin_group_invitation(args)["allowed"])
+        self.assertFalse(server.begin_group_invitation(args)["allowed"])
+        self.assertFalse(server.finish_group_invitation(args | {"state": "check"})["confirmed"])
+        server.read_group_identity.return_value = {"status": "present", "membersVerified": True}
+        self.assertTrue(server.finish_group_invitation(args | {"state": "check"})["confirmed"])
+        with closing(server.database()) as db:
+            self.assertEqual(db.execute("SELECT state FROM group_invitations").fetchone()[0], "completed")
+
+    def test_ambiguous_group_never_invites_or_creates_again(self):
+        self.configure(group=True)
+        self.scan()
+        customer = self.people[0]
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_jobs VALUES ('receipt', ?, 'Project', 'completed')", (customer,))
+            db.execute("INSERT INTO group_attempts (receipt_id,customer_id,adviser_id,started_at,updated_at,state,"
+                       "identity_status,group_candidate) VALUES ('receipt',?,'fixture-adviser','now','now',"
+                       "'completed','candidate','100@chatroom')", (customer,))
+        server.read_group_identity.return_value = {
+            "status": "present", "membersVerified": False, "inviteSafe": False,
+            "members": {"owner": True, "customer": False, "adviser": True}}
+        self.receive(customer, "Please arrange a group")
+        self.scan()
+        item = self.group_next()
+        self.assertIsNone(item["groupCustomerId"])
+        with closing(server.database()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM group_invitations").fetchone()[0], 0)
+
     def test_uncertain_group_preserves_queued_reply_and_blocks_repeat_group(self):
         self.configure()
         self.scan()
@@ -739,6 +977,27 @@ class BackgroundQueueTests(unittest.TestCase):
         plan = self.reply_plan(item)["plan"]
         self.assertIsNotNone(plan)
         self.assertTrue(server.begin_reply_delivery({"id": plan["id"], "revision": self.revision})["allowed"])
+
+    def test_new_group_request_waits_for_unconfirmed_group_to_be_resolved(self):
+        self.configure(group=True)
+        self.scan()
+        customer = self.people[0]
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_jobs VALUES ('fixture-group', ?, 'Expected name', 'uncertain')", (customer,))
+        self.receive(customer, "Please arrange a group")
+        self.scan()
+        with (patch.object(server, "active_reader_config", return_value=Path("fixture.json")),
+              patch.object(server, "run_local", return_value=SimpleNamespace(returncode=0, stdout='{"status":"candidate"}'))):
+            deadline = time.monotonic() + 3
+            while self.inbox["pending"][customer].get("groupLookupStatus") != "candidate" and time.monotonic() < deadline:
+                self.assertIsNone(self.next())
+                Event().wait(0.01)
+            self.assertTrue(self.inbox["pending"][customer]["groupEligible"])
+            self.assertTrue(self.inbox["pending"][customer]["groupUnconfirmedReported"])
+            self.assertEqual(self.inbox["pending"][customer]["groupLookupStatus"], "candidate")
+        with closing(server.database()) as db, db:
+            db.execute("DELETE FROM group_jobs WHERE id='fixture-group'")
+        self.assertEqual(self.next()["groupCustomerId"], customer)
 
     def test_partial_history_merge_keeps_old_cards_and_manual_edits(self):
         self.configure(reply="model")

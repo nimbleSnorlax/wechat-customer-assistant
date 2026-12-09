@@ -45,12 +45,16 @@ class CloudDiagnosticsTests(unittest.TestCase):
         with TemporaryDirectory() as directory, patch.object(server, "DATA", Path(directory)):
             data = Path(directory)
             (data / "cloud-diagnostics-enabled").touch()
-            server.app_diagnostic("model-first-finished", elapsed_ms=1780, version="0.1.76")
-            server.app_diagnostic("model-first-finished", elapsed_ms="private text", version="secret token")
+            identifier = "a" * 64
+            server.app_diagnostic("model-first-finished", elapsed_ms=1780, version="0.1.76", event_id=identifier)
+            server.app_diagnostic("model-first-finished", elapsed_ms="private text", version="secret token", event_id="private text")
             server.app_diagnostic("private customer message")
             lines = (data / "automation-app.log").read_text(encoding="ascii").splitlines()
             self.assertEqual(len(lines), 2)
             self.assertIn("elapsed_ms=1780 version=0.1.76", lines[0])
+            self.assertIn("event=" + hashlib.sha256(identifier.encode()).hexdigest()[:12], lines[0])
+            self.assertNotIn(identifier, lines[0])
+            self.assertNotIn("event=", lines[1])
             self.assertNotIn("private", " ".join(lines))
             self.assertNotIn("secret", " ".join(lines))
             self.assertTrue(all(cloud.safe_line(line) for line in lines))
@@ -66,7 +70,7 @@ class CloudDiagnosticsTests(unittest.TestCase):
             self.assertEqual(result, "正常回复")
             prompt = model.call_args_list[0].args[1][0]["content"]
             self.assertIn("不要无故道歉", prompt)
-            self.assertIn("依据当前对话和资料回答", prompt)
+            self.assertIn("依据当前对话、资料和通用知识回答", prompt)
             lines = (data / "automation-app.log").read_text(encoding="ascii")
             for event in ("model-first-started", "model-first-finished", "model-search-requested",
                           "model-search-empty", "model-rewrite-started", "model-rewrite-finished",
