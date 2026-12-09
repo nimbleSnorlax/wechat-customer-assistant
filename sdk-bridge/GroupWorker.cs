@@ -1254,6 +1254,7 @@ internal static class GroupWorker
                 trace?.Invoke("failure-base-type-" + SafeExceptionType(error.GetBaseException()));
             trace?.Invoke("failure-hr-" + unchecked((uint)error.HResult).ToString("X8"));
             trace?.Invoke("failure-site-" + GroupFailureSite(error));
+            trace?.Invoke("failure-click-step-" + GroupClickFailureStep(error));
             await report(new(GroupFailureState(actionGranted, actionStarted, created, welcomeSent)));
             throw;
         }
@@ -1294,6 +1295,13 @@ internal static class GroupWorker
             .Where(method => method?.DeclaringType?.Namespace?.StartsWith("WeChatAuto.") == true)
             .Select(method => method!.Name).ToArray();
         return GroupFailureSiteFromMethods(methods);
+    }
+
+    internal static string GroupClickFailureStep(Exception error)
+    {
+        var step = error.Data["group-click-step"] as string;
+        return step is "input-check" or "button-bounds" or "window-bounds" or "button-state"
+            or "hit-test" or "hit-parent" or "mouse-click" ? step : "other";
     }
 
     internal static string GroupFailureSiteFromMethods(IEnumerable<string> methods)

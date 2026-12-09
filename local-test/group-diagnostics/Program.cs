@@ -107,6 +107,15 @@ foreach (var (methods, expected) in siteCases)
     if (!Equals(failureSite.Invoke(null, [methods]), expected))
         throw new InvalidOperationException($"Group failure site mismatch: {expected}");
 Console.WriteLine($"Group failure sites: {siteCases.Length} cases passed.");
+var clickFailureStep = worker.GetMethod("GroupClickFailureStep", BindingFlags.Static | BindingFlags.NonPublic)!;
+var clickError = new UnauthorizedAccessException();
+clickError.Data["group-click-step"] = "hit-test";
+if (!Equals(clickFailureStep.Invoke(null, [clickError]), "hit-test"))
+    throw new InvalidOperationException("Group click failure step mismatch.");
+clickError.Data["group-click-step"] = "private data";
+if (!Equals(clickFailureStep.Invoke(null, [clickError]), "other"))
+    throw new InvalidOperationException("Group click failure step must not expose unrecognized data.");
+Console.WriteLine("Group click failure step diagnostics passed.");
 
 var inviteFailure = worker.GetMethod("GroupInvitationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
 var invitationCases = new (string? Error, string Expected)[]

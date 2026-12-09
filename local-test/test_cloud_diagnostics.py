@@ -34,7 +34,7 @@ class CloudDiagnosticsTests(unittest.TestCase):
                   "welcome-confirmed", "rename-completed", "failed-prepare",
                   "failure-reason-button-chat-info-hit-test-failed", "failure-reason-no-clickable-point",
                   "failure-type-NullReferenceException", "failure-base-type-COMException",
-                  "failure-hr-80070005", "failure-site-activate-button"]
+                  "failure-hr-80070005", "failure-site-activate-button", "failure-click-step-hit-test"]
         lines = [prefix + f"Worker stage: group-{event} event=1a2b3c4d5e6f elapsed_ms=1234."
                  for event in events]
         with TemporaryDirectory() as directory:
