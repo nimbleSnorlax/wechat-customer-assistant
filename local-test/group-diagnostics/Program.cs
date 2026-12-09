@@ -66,6 +66,19 @@ foreach (var (error, expected) in cases)
 }
 Console.WriteLine($"Group diagnostics: {cases.Length} classifications passed.");
 
+var buttonFailure = worker.GetMethod("GroupButtonFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
+var buttonCases = new (string? Error, string? Expected)[]
+{
+    ("建群打开聊天信息：按钮被遮挡或无法确认点击位置。", "button-chat-info-hit-test-failed"),
+    ("建群重试打开联系人选择：按钮不可见或位置不在微信窗口内。", "button-picker-retry-not-visible"),
+    ("建群打开聊天信息：客户姓名", null),
+    (null, null)
+};
+foreach (var (error, expected) in buttonCases)
+    if (!Equals(buttonFailure.Invoke(null, [error]), expected))
+        throw new InvalidOperationException($"Button failure classification mismatch: {expected}");
+Console.WriteLine($"Group button diagnostics: {buttonCases.Length} cases passed.");
+
 var inviteFailure = worker.GetMethod("GroupInvitationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
 var invitationCases = new (string? Error, string Expected)[]
 {

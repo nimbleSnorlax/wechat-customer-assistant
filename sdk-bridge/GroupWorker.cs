@@ -545,16 +545,28 @@ internal static class GroupWorker
         var reason = error is WeChatClientFactory.AccountVerificationException account ? $" {account.Reason}" : "";
         // Log only the fixed SDK button diagnostics; arbitrary exception messages may
         // contain customer data and must not be uploaded to cloud diagnostics.
-        var buttonReasons = new[] { "按钮不可见或位置不在微信窗口内。", "按钮被遮挡或无法确认点击位置。" };
-        var buttonStages = new[] { "打开联系人选择", "重试打开联系人选择", "打开聊天信息", "重试打开聊天信息" };
-        var buttonReason = buttonStages.SelectMany(s => buttonReasons.Select(r => $"建群{s}：{r}"))
-            .FirstOrDefault(message => error.Message == message);
+        var buttonReason = GroupButtonFailure(error.Message);
         if (buttonReason is not null) reason += $" {buttonReason}";
         var caller = new System.Diagnostics.StackTrace(error).GetFrames()
             .Select(entry => entry.GetMethod())
             .FirstOrDefault(entry => entry?.DeclaringType?.Namespace?.StartsWith("WeChatAuto.") == true);
         var source = caller is null ? "" : $" from {caller.DeclaringType?.Name}.{caller.Name}";
         TraceWorker($"{stage}: {error.GetType().Name}{status}{socket}{reason} ({method}){source}");
+    }
+
+    internal static string? GroupButtonFailure(string? message)
+    {
+        var stages = new (string Label, string Code)[] {
+            ("打开联系人选择", "picker"), ("重试打开联系人选择", "picker-retry"),
+            ("打开聊天信息", "chat-info"), ("重试打开聊天信息", "chat-info-retry") };
+        var reasons = new (string Label, string Code)[] {
+            ("按钮不可见或位置不在微信窗口内。", "not-visible"),
+            ("按钮被遮挡或无法确认点击位置。", "hit-test-failed") };
+        foreach (var stage in stages)
+            foreach (var reason in reasons)
+                if (message == $"建群{stage.Label}：{reason.Label}")
+                    return $"button-{stage.Code}-{reason.Code}";
+        return null;
     }
     private static Task Result(HttpClient api, Plan plan, string state, string[]? members = null, string? actualGroupName = null) =>
         Post(api, "result", new { plan.Id, state, members, actualGroupName, completedAt = DateTimeOffset.Now.ToString("O") });

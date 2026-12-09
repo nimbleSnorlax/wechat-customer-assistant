@@ -19,6 +19,7 @@ class CloudDiagnosticsTests(unittest.TestCase):
     def test_only_operational_lines_are_allowed(self):
         prefix = "2026-12-09T12:30:00+08:00 "
         self.assertIsNotNone(cloud.safe_line(prefix + "verify-and-reply: InvalidOperationException (MoveNext)"))
+        self.assertIsNotNone(cloud.safe_line(prefix + "verify-and-group: InvalidOperationException button-chat-info-hit-test-failed (ClickVisibleButton)"))
         self.assertIsNone(cloud.safe_line(prefix + "Message from Peter: secret"))
         self.assertIsNone(cloud.safe_line(prefix + "Contact lookup: 私人姓名"))
         self.assertIsNone(cloud.safe_line("not a timestamp"))
