@@ -1249,6 +1249,9 @@ internal static class GroupWorker
             // Stack-frame names can contain characters rejected by cloud filtering,
             // and reporting itself can fail before the outer handler logs the error.
             trace?.Invoke("failure-reason-" + GroupCreationException(error));
+            trace?.Invoke("failure-type-" + SafeExceptionType(error));
+            if (error.GetBaseException() != error)
+                trace?.Invoke("failure-base-type-" + SafeExceptionType(error.GetBaseException()));
             await report(new(GroupFailureState(actionGranted, actionStarted, created, welcomeSent)));
             throw;
         }
@@ -1274,6 +1277,13 @@ internal static class GroupWorker
             "HttpRequestException" => "local-request-failed",
             _ => "other"
         };
+
+    internal static string SafeExceptionType(Exception error)
+    {
+        var name = error.GetType().Name;
+        return name.Length is > 0 and <= 80 && name.All(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '_')
+            ? name : "unknown";
+    }
 
     internal static string GroupCreationFailure(string? error) => error switch
     {

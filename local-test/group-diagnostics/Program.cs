@@ -91,6 +91,10 @@ foreach (var (error, expected) in exceptionCases)
     if (!Equals(groupException.Invoke(null, [error]), expected))
         throw new InvalidOperationException($"Creation exception classification mismatch: {expected}");
 Console.WriteLine($"Group creation exceptions: {exceptionCases.Length} cases passed.");
+var safeExceptionType = worker.GetMethod("SafeExceptionType", BindingFlags.Static | BindingFlags.NonPublic)!;
+if (!Equals(safeExceptionType.Invoke(null, [new NullReferenceException("private content")]), "NullReferenceException"))
+    throw new InvalidOperationException("Exception type diagnostic mismatch.");
+Console.WriteLine("Group exception type diagnostic passed.");
 
 var inviteFailure = worker.GetMethod("GroupInvitationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
 var invitationCases = new (string? Error, string Expected)[]
