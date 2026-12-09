@@ -4407,16 +4407,24 @@ def begin_reply_delivery(value):
     identifier = text_field(value.get("id"), 64, "发送回执编号", True)
     revision = value.get("revision")
     settings = read_settings()
-    if (WORKBENCH_EXIT.is_set() or AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set()
+    if (WORKBENCH_EXIT.is_set() or AUTOMATION_PAUSED.is_set()
             or not settings["reply"]["enabled"]
             or automation_revision(settings) != revision):
         return {"allowed": False}
     with BACKGROUND_LOCK, closing(database()) as connection, connection:
         if (BACKGROUND_INBOX.get("readError") or BACKGROUND_INBOX.get("needsScan")
                 or STATUS_CACHE[1].get("connectionChecking", True) or request_account() is not ACTIVE_ACCOUNT
-                or AUTOMATION_PAUSED.is_set() or MOMENTS_DESKTOP_REQUESTED.is_set() or WORKBENCH_EXIT.is_set()):
+                or AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set()):
             return {"allowed": False}
-        if pending_reply(revision, identifier) is None:
+        pending = pending_reply(revision, identifier)
+        if MOMENTS_DESKTOP_REQUESTED.is_set():
+            # The moments task waits for this child to exit before using the desktop.
+            # Only the already dispatched reply may finish during that handoff.
+            active = BACKGROUND_INBOX.get("pending", {}).get(BACKGROUND_INBOX.get("activeChat"))
+            if (SDK_CHILD is None or SDK_CHILD.poll() is not None or pending is not active
+                    or not pending or not pending.get("dispatched")):
+                return {"allowed": False}
+        if pending is None:
             held = connection.execute("SELECT 1 FROM reply_holds WHERE id=? AND revision=? AND profile=?",
                                       (identifier, revision, history_profile())).fetchone()
             if not held:

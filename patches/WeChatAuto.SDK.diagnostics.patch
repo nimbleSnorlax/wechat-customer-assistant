@@ -49,3 +49,48 @@
                      System.Diagnostics.Debug.WriteLine($"===== 来自 {title.Title} 的消息 ======");
                      foreach (var item in result)
                      {
+@@ -328,5 +347,6 @@
+                 //得到所有待处理的item
+                 var newSnapshot = new List<string>();
++                TracePullStage("snapshot-started");
+                 foreach (var item in root.Items)
+                 {
+                     token.ThrowIfCancellationRequested();
+@@ -368,6 +388,7 @@
+                         }
+                     }
+                 }
++                TracePullStage("snapshot-finished");
+                 var exceptList = newSnapshot.Except(oldSnapshot).ToList();
+                 if (exceptList.Count() > 0)
+                 {
+@@ -417,8 +438,10 @@
+             {
+                 this._Client.MainWindow.Focus();
+                 token.ThrowIfCancellationRequested();
++                TracePullStage("item-tree-started");
+                 if (!item.IsElementInTree(root))
+                     continue;
++                TracePullStage("item-tree-finished");
+                 if (businessMessageClassNames.Contains(item.ClassName))
+                 {
+                     var realHeight = item.BoundingRectangle.Height > height ? height : item.BoundingRectangle.Height;
+@@ -435,6 +458,7 @@
+                 if (!IsSystemMessage(item, ref date))
+                 {
+                     //非系统消息.
++                    TracePullStage("sender-started");
+                     var nickName = ReadPrivateSenderWithoutTemplate(item, title, _Client.MainWindow, leftImage, rightImage);
+                     if (nickName == null)
+                     {
+@@ -446,7 +470,10 @@
+                             nickName = _GetNickNameFromOCRWithPull(item, ratio, CancellationToken.None, title, automation, direction, options, mat);
+                         }
+                     }
++                    TracePullStage("sender-finished");
++                    TracePullStage("content-started");
+                     var normalMessage = _GetNormalMessageCore__(nickName, item, title, automation, ref date, options, root, this._Client.MainWindow);
++                    TracePullStage("content-finished");
+                     if (normalMessage != null)
+                     {
+                         pageResult.Add(normalMessage);

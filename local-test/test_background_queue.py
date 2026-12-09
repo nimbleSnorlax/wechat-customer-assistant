@@ -427,6 +427,59 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual(self.reply_plan(self.next())["plan"], plan)
         self.assertTrue(server.begin_reply_delivery(request)["allowed"])
 
+    def test_inflight_reply_finishes_before_moments_uses_desktop(self):
+        self.configure()
+        self.scan()
+        self.receive(self.people[0], "Waiting for the window")
+        self.scan()
+        item = self.next()
+        plan = self.reply_plan(item)["plan"]
+        request = {"id": plan["id"], "revision": self.revision}
+        exited, entered, release = Event(), Event(), Event()
+
+        class Child:
+            def poll(self):
+                return 0 if exited.is_set() else None
+
+        def moments():
+            with server.moments_desktop():
+                entered.set()
+                self.assertTrue(release.wait(3))
+
+        with patch.multiple(server, SDK_CHILD=Child(), SDK_WINDOW_LOCK=Lock()):
+            with ThreadPoolExecutor() as pool:
+                task = pool.submit(moments)
+                try:
+                    self.assertTrue(server.MOMENTS_DESKTOP_REQUESTED.wait(2))
+                    self.assertFalse(entered.is_set())
+                    self.assertTrue(server.begin_reply_delivery(request)["allowed"])
+                    exited.set()
+                    self.assertTrue(entered.wait(2))
+                    self.assertFalse(server.begin_reply_delivery(request)["allowed"])
+                finally:
+                    exited.set()
+                    release.set()
+                task.result(timeout=3)
+
+    def test_moments_handoff_rejects_a_different_pending_reply(self):
+        self.configure()
+        self.scan()
+        self.receive(self.people[0], "First")
+        self.receive(self.people[1], "Second")
+        self.scan()
+        first = self.next()
+        second = next(item for item in self.inbox["pending"].values() if item["eventId"] != first["eventId"])
+        second_plan = self.reply_plan(second)["plan"]
+        self.assertNotEqual(first["eventId"], second["eventId"])
+
+        class Child:
+            def poll(self):
+                return None
+
+        with patch.object(server, "SDK_CHILD", Child()):
+            server.MOMENTS_DESKTOP_REQUESTED.set()
+            self.assertFalse(server.begin_reply_delivery({"id": second_plan["id"], "revision": self.revision})["allowed"])
+
     def test_while_group_model_is_busy_new_messages_replace_only_their_own_chat(self):
         self.configure(reply=None, group=True)
         self.scan()

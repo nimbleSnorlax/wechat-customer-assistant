@@ -608,7 +608,7 @@ internal static class GroupWorker
         if (responsePlan.Retry) return false;
         var plan = responsePlan.Plan;
         if (plan is null) return true;
-        if (config.BackgroundReceive && !await StillCurrent(api, config.Revision, stopping))
+        if (config.BackgroundReceive && !await StillCurrent(api, config.Revision, stopping, finishing: "reply"))
             return false;
         if (wechatProcess is int processId && !WeChatWindows.IsMainForeground(processId, config.WeChatWindowHandle)
             && (!WeChatWindows.TryFocusLoggedIn(processId, config.WeChatWindowHandle, waitForIdle: true)
@@ -630,7 +630,7 @@ internal static class GroupWorker
                 await client.PauseMessageListener();
                 listenerPaused = true;
             }
-            if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision))
+            if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision, finishing: config.BackgroundReceive ? "reply" : null))
             {
                 if (config.BackgroundReceive) return false;
                 await Acknowledge("cancelled");
@@ -658,7 +658,7 @@ internal static class GroupWorker
                 await Acknowledge("cancelled");
                 return true;
             }
-            if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision))
+            if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision, finishing: config.BackgroundReceive ? "reply" : null))
             {
                 if (config.BackgroundReceive) return false;
                 await Acknowledge("cancelled");
