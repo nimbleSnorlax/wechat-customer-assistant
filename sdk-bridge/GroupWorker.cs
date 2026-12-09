@@ -386,7 +386,7 @@ internal static class GroupWorker
 
     private static async Task DeferBackgroundMessage(HttpClient api, Config config, Candidate incoming, string? kind, string state)
     {
-        await Post(api, "background-defer", new { incoming.CustomerId, incoming.EventId, incoming.ResumeReply, config.Revision });
+        await Post(api, "background-defer", new { incoming.CustomerId, incoming.EventId, incoming.ResumeReply, config.Revision, kind });
         if (kind is null)
             await SetStates(api, config, state);
         else
@@ -768,9 +768,16 @@ internal static class GroupWorker
         if (incoming.TrailingImages is < 0 or > 8) return false;
         var count = incoming.TrailingImages + 1;
         var recent = await ReadLatest(client, target.Name, count);
-        return recent.Count >= count && MatchesIncoming(recent[^count], target, incoming)
+        var matches = recent.Count >= count && MatchesIncoming(recent[^count], target, incoming)
             && recent.TakeLast(incoming.TrailingImages).All(message =>
                 message.MessageType == MessageType.图片 && message.Who == target.Name);
+        if (!matches)
+        {
+            var anchor = recent.Count >= count ? recent[^count] : null;
+            TraceWorker($"Incoming check failed: count={recent.Count}/{count}, text={anchor?.MessageType == MessageType.文字}, "
+                + $"sender={anchor?.Who == target.Name}, content={anchor is not null && TextHash(anchor.Message) == incoming.LastTextHash}.");
+        }
+        return matches;
     }
 
     private static bool MatchesIncoming(SimpleMessageBubble message, Contact target, Candidate incoming) =>

@@ -172,6 +172,44 @@ class BackgroundQueueTests(unittest.TestCase):
         self.ack(current)
         self.assertEqual(self.next()["customerId"], second)
 
+    def test_repeated_contact_failure_waits_without_blocking_other_conversations(self):
+        self.configure()
+        self.scan()
+        first, second = self.people[:2]
+        self.receive(first, "Cannot be verified", seconds=1)
+        self.receive(second, "Waiting for a reply", seconds=2)
+        self.scan()
+        item = self.next()
+        request = item | {"revision": self.revision, "kind": "group"}
+        with patch.object(server.time, "monotonic", return_value=100):
+            server.update_background_message(request, defer=True)
+            self.assertIsNone(self.next())
+        with patch.object(server.time, "monotonic", return_value=120):
+            self.assertEqual(self.next()["eventId"], item["eventId"])
+            server.update_background_message(request, defer=True)
+            other = self.next()
+            self.assertEqual(other["customerId"], second)
+            self.ack(other)
+            self.assertIsNone(self.next())
+            self.assertIn(first, self.inbox["pending"])
+        with patch.object(server.time, "monotonic", return_value=120 + server.BACKGROUND_CONVERSATION_COOLDOWN):
+            self.assertEqual(self.next()["eventId"], item["eventId"])
+
+    def test_account_verification_failure_does_not_move_to_other_conversation(self):
+        self.configure()
+        self.scan()
+        first, second = self.people[:2]
+        self.receive(first, "First", seconds=1)
+        self.receive(second, "Second", seconds=2)
+        self.scan()
+        item = self.next()
+        with patch.object(server.time, "monotonic", return_value=100):
+            for _ in range(3):
+                server.update_background_message(item | {"revision": self.revision, "kind": None}, defer=True)
+            self.assertIsNone(self.next())
+        with patch.object(server.time, "monotonic", return_value=120):
+            self.assertEqual(self.next()["customerId"], first)
+
     def test_pending_retry_does_not_resume_another_held_conversation(self):
         self.configure(reply="model")
         self.scan()

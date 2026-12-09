@@ -70,6 +70,8 @@ BACKGROUND_GROUP_REPLY_WAIT = 3
 BACKGROUND_GROUP_MODEL_TIMEOUT = 32
 BACKGROUND_CONTACT_RETRY_DELAY = 30
 BACKGROUND_DESKTOP_RETRY_DELAY = 20
+BACKGROUND_CONVERSATION_RETRY_LIMIT = 2
+BACKGROUND_CONVERSATION_COOLDOWN = 300
 BACKGROUND_FOCUS_RETRY_DELAY = 15
 REPLY_LOOKUPS = set()
 REPLY_HOLD_TEXT = "稍等，我对一下手头的资料。"
@@ -3598,7 +3600,9 @@ def background_action(inbox, settings):
         current = inbox.get("activeChat")
         if current and current not in pending and BACKGROUND_SCAN_LOCK.locked():
             return None
-        waiting = sorted(pending.items(), key=lambda entry: (entry[0] != current, entry[1]["queuedAt"]))
+        now = time.monotonic()
+        waiting = sorted((entry for entry in pending.items() if entry[1].get("retryAfter", 0) <= now),
+                         key=lambda entry: (entry[0] != current, entry[1]["queuedAt"]))
     # Keep the current conversation at the head of the queue, including during retries.
     for chat, item in waiting[:1]:
         deferred = inbox.get("desktopRetries", {}).get(item["eventId"], 0)
@@ -4018,6 +4022,14 @@ def update_background_message(value, request_focus=False, defer=False):
                     and active == (value.get("revision"), history_profile())
                     and (chat is not None or value.get("resumeReply") is True)):
                 BACKGROUND_INBOX.setdefault("desktopRetries", {})[event] = time.monotonic() + BACKGROUND_DESKTOP_RETRY_DELAY
+                if chat is not None and value.get("kind") in ("reply", "group"):
+                    item = pending[chat]
+                    item["desktopFailures"] = item.get("desktopFailures", 0) + 1
+                    if item["desktopFailures"] >= BACKGROUND_CONVERSATION_RETRY_LIMIT:
+                        item["desktopFailures"] = 0
+                        item["retryAfter"] = time.monotonic() + BACKGROUND_CONVERSATION_COOLDOWN
+                        if BACKGROUND_INBOX.get("activeChat") == chat:
+                            BACKGROUND_INBOX.pop("activeChat", None)
             return {"ok": True}
         if chat is not None:
             with closing(database()) as connection, connection:
@@ -5126,7 +5138,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/group-worker/background-message":
                 candidate = next_background_message(param("revision"))
                 private_fields = {"conversation", "groupCustomer", "formerGroupId", "queuedAt", "dispatched",
-                                  "groupRetryAt", "replyRetryAt", "groupRetries", "replyRetries"}
+                                  "groupRetryAt", "replyRetryAt", "groupRetries", "replyRetries", "retryAfter", "desktopFailures"}
                 return self.reply({key: value for key, value in candidate.items() if key not in private_fields} if candidate else None)
             if method == "POST" and path == "/api/group-worker/background-focus":
                 return self.reply(update_background_message(self.payload(), request_focus=True))
