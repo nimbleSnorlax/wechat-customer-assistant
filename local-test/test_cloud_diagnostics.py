@@ -21,6 +21,23 @@ class CloudDiagnosticsTests(unittest.TestCase):
         self.assertIsNone(cloud.safe_line(prefix + "Message from Peter: secret"))
         self.assertIsNone(cloud.safe_line(prefix + "Contact lookup: 私人姓名"))
         self.assertIsNone(cloud.safe_line("not a timestamp"))
+        self.assertIsNotNone(cloud.safe_line(prefix + "Inbox stage: queued-reply."))
+        self.assertIsNotNone(cloud.safe_line(prefix + "Worker stage: account-verified."))
+
+    def test_app_and_worker_logs_have_independent_cursors(self):
+        with TemporaryDirectory() as directory:
+            data = Path(directory)
+            prefix = "2026-12-09T12:30:00+08:00 "
+            (data / "automation-worker.log").write_text(prefix + "Worker stage: account-verified.\n", encoding="utf-8")
+            (data / "automation-app.log").write_text(prefix + "Inbox stage: queued-reply.\n", encoding="utf-8")
+            with patch.object(cloud, "post", return_value={"ok": True}) as send:
+                cloud.upload_once(data, "token", "device", "https://example.invalid")
+                cloud.upload_once(data, "token", "device", "https://example.invalid", source="app")
+                cloud.upload_once(data, "token", "device", "https://example.invalid")
+                cloud.upload_once(data, "token", "device", "https://example.invalid", source="app")
+                self.assertEqual(send.call_count, 2)
+                self.assertIn("Worker stage:", send.call_args_list[0].args[1]["lines"][0])
+                self.assertIn("Inbox stage:", send.call_args_list[1].args[1]["lines"][0])
 
     def test_failed_upload_keeps_the_cursor_and_success_advances_it(self):
         with TemporaryDirectory() as directory:

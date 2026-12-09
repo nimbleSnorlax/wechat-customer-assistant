@@ -80,6 +80,14 @@ BACKGROUND_DESKTOP_RETRY_DELAY = 20
 BACKGROUND_CONVERSATION_RETRY_LIMIT = 2
 BACKGROUND_CONVERSATION_COOLDOWN = 300
 BACKGROUND_FOCUS_RETRY_DELAY = 15
+APP_DIAGNOSTIC_LOCK = threading.Lock()
+APP_DIAGNOSTIC_EVENTS = frozenset({"scan-started", "queued-reply", "queued-group", "queued-both",
+    "dispatch-reply", "dispatch-group", "group-eligible", "group-ineligible", "group-error",
+    "reader-error", "source-verified", "source-changed", "source-unavailable", "queue-changed",
+    "no-pending", "defer-reply", "defer-group", "defer-account", "queue-acknowledged",
+    "source-event-mismatch", "source-text-mismatch", "source-images-mismatch",
+    "model-http-4xx", "model-http-5xx", "model-timeout", "model-connection", "model-invalid",
+    "model-other", "model-retry", "model-failed"})
 REPLY_LOOKUPS = set()
 REPLY_HOLD_TEXT = "稍等，我对一下手头的资料。"
 REPLY_LOOKUP_FALLBACK = "这个我也说不准。"
@@ -3564,6 +3572,21 @@ def read_background_texts(owner, chats, context_chats=(), context_limit=DEFAULTS
     raise AppError("后台接收暂时无法核对消息来源。", 503)
 
 
+def app_diagnostic(event):
+    """Record only fixed operational events, never message or contact details."""
+    if event not in APP_DIAGNOSTIC_EVENTS or not (DATA / "cloud-diagnostics-enabled").is_file():
+        return
+    try:
+        with APP_DIAGNOSTIC_LOCK:
+            path = DATA / "automation-app.log"
+            if path.is_file() and path.stat().st_size >= 128 * 1024:
+                os.replace(path, path.with_name(path.name + ".previous"))
+            with path.open("a", encoding="ascii") as output:
+                output.write(f"{datetime.now(timezone.utc).isoformat(timespec='milliseconds')} Inbox stage: {event}.\n")
+    except OSError:
+        pass
+
+
 def existing_group_job(connection, group_id, former_id):
     # Older reservations did not distinguish preparation from starting the desktop action.
     return connection.execute(
@@ -3597,6 +3620,7 @@ def background_group_decision(inbox, chat, item, settings):
         if failure and not item.get("replyCustomerId") and defer_background_model(item, "group", failure):
             return
         item["groupEligible"] = eligible
+        app_diagnostic("group-error" if failure else "group-eligible" if eligible else "group-ineligible")
         if failure:
             report_automation_status({"kind": "group", "state": "error"})
 
@@ -3677,6 +3701,7 @@ def background_action(inbox, settings):
                 if not existing:
                     item["dispatched"] = True
                     inbox["activeChat"] = chat
+                    app_diagnostic("dispatch-group")
                     return item.copy()
                 item["groupEligible"] = False
             if item.get("replyCustomerId"):
@@ -3686,6 +3711,7 @@ def background_action(inbox, settings):
                 if not exists:
                     item["dispatched"] = True
                     inbox["activeChat"] = chat
+                    app_diagnostic("dispatch-reply")
                     return item | {"groupCustomerId": None}
             forget_background_message(history_profile(), chat, item["eventId"])
             del pending[chat]
@@ -3797,6 +3823,7 @@ def collect_background_messages(inbox):
                              ownerAlias=owner_alias, ownerName=owner_name, adviserAccounts={},
                              readyAtStart=ready_at_start, groupsAtStart=groups_at_start,
                              desktopRetries={}, focusRetryAt=0.0, contactRetryAt={})
+            app_diagnostic("scan-started")
         with BACKGROUND_LOCK:
             inbox["sessions"] = sessions
         ready_at_start = inbox["readyAtStart"]
@@ -3937,6 +3964,7 @@ def collect_background_messages(inbox):
                     if group_id and resuming:
                         item["groupEligible"] = True
                     pending[chat] = item
+                    app_diagnostic("queued-both" if group_id and reply_id else "queued-group" if group_id else "queued-reply")
         with BACKGROUND_LOCK:
             inbox.pop("needsScan", None)
 
@@ -3957,6 +3985,8 @@ def monitor_background_inbox(stop):
             print(f"WeChat background reader: {type(error).__name__}", file=sys.stderr)
             failure = "后台接收暂时无法读取微信消息。"
         finally:
+            if failure and failure != inbox.get("readError"):
+                app_diagnostic("reader-error")
             with BACKGROUND_LOCK:
                 inbox["readError"] = failure
             REQUEST_ACCOUNT.reset(scope)
@@ -4010,13 +4040,21 @@ def verify_background_anchor(value):
                       if item["eventId"] == event and customer in
                       (item.get("customerId"), item.get("replyCustomerId"), item.get("groupCustomerId"))), None)
     if not match or not revision or revision[1] != history_profile():
+        app_diagnostic("no-pending")
         return {"matches": False, "reason": "no-pending"}
     chat, item = match
     row = read_background_texts(revision[1], [chat]).get(chat)
     if not isinstance(row, dict) or type(row.get("timestamp")) is not int or not isinstance(row.get("text"), str):
+        app_diagnostic("source-unavailable")
         return {"matches": False, "reason": "source-unavailable"}
     text_hash = hashlib.sha256(row["text"].encode()).hexdigest()
     latest_event = hashlib.sha256(f"background\n{chat}\n{row['timestamp']}\n{text_hash}".encode()).hexdigest()
+    if latest_event != event:
+        app_diagnostic("source-event-mismatch")
+    if text_hash != item.get("lastTextHash"):
+        app_diagnostic("source-text-mismatch")
+    if row.get("trailingImages", 0) != item.get("trailingImages", 0):
+        app_diagnostic("source-images-mismatch")
     matches = (latest_event == event and text_hash == item.get("lastTextHash")
                and row.get("trailingImages", 0) == item.get("trailingImages", 0))
     with BACKGROUND_LOCK:
@@ -4026,8 +4064,9 @@ def verify_background_anchor(value):
                       and current and current.get("eventId") == event
                       and current.get("lastTextHash") == item.get("lastTextHash")
                       and current.get("trailingImages", 0) == item.get("trailingImages", 0))
-        return {"matches": matches and active,
-                "reason": "verified" if matches and active else "source-changed" if not matches else "queue-changed"}
+        reason = "verified" if matches and active else "source-changed" if not matches else "queue-changed"
+        app_diagnostic("source-verified" if reason == "verified" else reason)
+        return {"matches": matches and active, "reason": reason}
 
 
 def update_background_message(value, request_focus=False, defer=False):
@@ -4064,6 +4103,7 @@ def update_background_message(value, request_focus=False, defer=False):
                     and active == (value.get("revision"), history_profile())
                     and (chat is not None or value.get("resumeReply") is True)):
                 BACKGROUND_INBOX.setdefault("desktopRetries", {})[event] = time.monotonic() + BACKGROUND_DESKTOP_RETRY_DELAY
+                app_diagnostic("defer-reply" if value.get("kind") == "reply" else "defer-group" if value.get("kind") == "group" else "defer-account")
                 if chat is not None and value.get("kind") in ("reply", "group"):
                     item = pending[chat]
                     item["desktopFailures"] = item.get("desktopFailures", 0) + 1
@@ -4080,6 +4120,7 @@ def update_background_message(value, request_focus=False, defer=False):
                 connection.execute("DELETE FROM reply_jobs WHERE id=? AND state='ready' "
                                    "AND NOT EXISTS (SELECT 1 FROM reply_holds WHERE id=?)", (event, event))
             del pending[chat]
+            app_diagnostic("queue-acknowledged")
             if BACKGROUND_INBOX.get("activeChat") == chat:
                 BACKGROUND_INBOX.pop("activeChat", None)
     return {"ok": True}
@@ -4301,12 +4342,25 @@ def build_reply_plan(value):
                 if image:
                     image_file = image["imageFile"]
             except AppError as error:
+                cause = error.__cause__
+                if isinstance(cause, urllib.error.HTTPError):
+                    app_diagnostic("model-http-4xx" if 400 <= cause.code < 500 else "model-http-5xx")
+                elif isinstance(getattr(cause, "reason", cause), TimeoutError):
+                    app_diagnostic("model-timeout")
+                elif isinstance(cause, (OSError, http.client.IncompleteRead)):
+                    app_diagnostic("model-connection")
+                elif isinstance(cause, (ValueError, KeyError, IndexError, TypeError)):
+                    app_diagnostic("model-invalid")
+                else:
+                    app_diagnostic("model-other")
                 with BACKGROUND_LOCK, closing(database()) as connection:
                     held = lookup_registered and connection.execute("SELECT 1 FROM reply_holds WHERE id=?", (event,)).fetchone()
                     if not held:
                         if pending_reply(revision, event, identifier) is item:
                             if defer_background_model(item, "reply", error):
+                                app_diagnostic("model-retry")
                                 return {"plan": None, "retry": True}
+                            app_diagnostic("model-failed")
                             report_automation_status({"kind": "reply", "state": "error"})
                         return {"plan": None}
                     answer = REPLY_LOOKUP_FALLBACK

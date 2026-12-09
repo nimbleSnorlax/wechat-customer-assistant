@@ -93,6 +93,16 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual(self.next()["customerId"], self.people[1])
         self.classify.assert_called_once()
 
+    def test_app_diagnostics_accept_only_fixed_events(self):
+        with TemporaryDirectory() as directory, patch.object(server, "DATA", Path(directory)):
+            data = Path(directory)
+            (data / "cloud-diagnostics-enabled").touch()
+            server.app_diagnostic("queued-reply")
+            server.app_diagnostic("private message from Peter")
+            text = (data / "automation-app.log").read_text(encoding="ascii")
+            self.assertIn("Inbox stage: queued-reply.", text)
+            self.assertNotIn("Peter", text)
+
     def test_reply_only_ignores_unconfigured_conversation(self):
         self.configure()
         self.scan()

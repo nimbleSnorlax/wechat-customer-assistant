@@ -22,7 +22,7 @@ ALLOWED = (
     "Verified current incoming text;", "Reply delivery confirmed.",
     "Image delivery could not be confirmed:", "Lookup notice deferred", "Group rename:",
     "New incoming text queued.", "Listener registered.", "Recovered incoming message",
-    "Verified incoming message",
+    "Verified incoming message", "Worker stage:", "Inbox stage:",
 )
 
 

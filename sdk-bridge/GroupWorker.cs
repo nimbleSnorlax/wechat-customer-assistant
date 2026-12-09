@@ -274,6 +274,7 @@ internal static class GroupWorker
             await SetStates(api, config, "background");
             return false;
         }
+        TraceWorker($"Worker stage: received group={incoming.GroupCustomerId is not null}, reply={incoming.ReplyCustomerId is not null}, resume={incoming.ResumeReply}, images={incoming.TrailingImages}.");
 
         setStage("detect-wechat");
         if (config.WeChatProcessId is not int wechatProcess)
@@ -326,6 +327,7 @@ internal static class GroupWorker
         var replyId = incoming.ReplyCustomerId ?? (groupId is null ? incoming.CustomerId : null);
         var assignment = resolved.Customers.SingleOrDefault(target => target.Id == groupId);
         var contact = resolved.ReplyTargets.SingleOrDefault(target => target.Id == replyId);
+        TraceWorker($"Worker stage: resolved group={assignment is not null}, reply={contact is not null}.");
         if (assignment is null && contact is null)
         {
             await Post(api, "background-ack", new { incoming.CustomerId, incoming.EventId });
@@ -351,6 +353,7 @@ internal static class GroupWorker
                 return false;
             }
             accountVerified = true;
+            TraceWorker("Worker stage: account-verified.");
             var grouped = false;
             if (assignment is not null)
             {
@@ -358,6 +361,7 @@ internal static class GroupWorker
                 await Post(api, "state", new { kind = "group", state = "grouping" });
                 grouped = await HandleCandidate(api, session.Client, resolved,
                     incoming with { CustomerId = assignment.Id }, stopping);
+                TraceWorker($"Worker stage: group-finished handled={grouped}.");
             }
             if (!grouped && contact is not null)
             {
@@ -369,6 +373,7 @@ internal static class GroupWorker
                     return false;
             }
             await Post(api, "background-ack", new { incoming.CustomerId, incoming.EventId });
+            TraceWorker("Worker stage: queue-acknowledged.");
             return true;
         }
         catch (Exception error) when (DesktopInterrupted(error, stopping))
@@ -415,6 +420,7 @@ internal static class GroupWorker
             if (selected is not null) TraceWorker("Contact lookup: account ID did not match.");
             throw new InvalidOperationException("The configured contact is not uniquely verifiable.");
         }
+        TraceWorker("Worker stage: contact-verified.");
         return selected;
     }
 
@@ -575,6 +581,7 @@ internal static class GroupWorker
                 return incoming.ResumeReply;
             }
         }
+        TraceWorker("Worker stage: reply-plan-started.");
         var planTask = RequestReplyPlan(api, config, incoming, stopping);
         if (config.BackgroundReceive && !incoming.ResumeReply
             && await Task.WhenAny(planTask, Task.Delay(LookupNoticeDelay, stopping)) != planTask)
@@ -787,10 +794,13 @@ internal static class GroupWorker
             && recent.TakeLast(incoming.TrailingImages).All(message => message.Who == target.Name);
         if (!matches)
         {
+            var senderKind = anchor is null ? "missing" : string.IsNullOrWhiteSpace(anchor.Who) ? "unknown"
+                : anchor.Who == "我" ? "self" : anchor.Who == target.Name ? "target" : "other";
             TraceWorker($"Incoming check failed: count={recent.Count}/{count}, text={anchor?.MessageType == MessageType.文字}, "
-                + $"sender={anchor?.Who == target.Name}, content={anchor is not null && TextHash(anchor.Message) == incoming.LastTextHash}.");
+                + $"sender={anchor?.Who == target.Name}, sender-kind={senderKind}, content={anchor is not null && TextHash(anchor.Message) == incoming.LastTextHash}.");
             if (sameContent && !incoming.ResumeReply && incoming.HoldText is null)
             {
+                TraceWorker("Worker stage: local-source-check-started.");
                 using var response = await SendJson(api, "background-verify-anchor",
                     new { incoming.EventId, incoming.CustomerId }, stopping);
                 response.EnsureSuccessStatusCode();

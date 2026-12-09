@@ -31,7 +31,7 @@ ALLOWED = (
     "Verified current incoming text;", "Reply delivery confirmed.",
     "Image delivery could not be confirmed:", "Lookup notice deferred",
     "Group rename:", "New incoming text queued.", "Listener registered.",
-    "Recovered incoming message", "Verified incoming message",
+    "Recovered incoming message", "Verified incoming message", "Worker stage:", "Inbox stage:",
 )
 
 
@@ -103,13 +103,15 @@ def post(endpoint: str, payload: dict, token: str | None = None):
         return json.load(response)
 
 
-def upload_once(data: Path, token: str, device: str, endpoint: str):
-    state_path = data / "cloud-diagnostics-cursor.json"
+def upload_once(data: Path, token: str, device: str, endpoint: str, *, source: str = "worker"):
+    if source not in {"worker", "app"}:
+        raise ValueError("Unknown diagnostic source")
+    state_path = data / ("cloud-diagnostics-cursor.json" if source == "worker" else "cloud-diagnostics-app-cursor.json")
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         state = {}
-    path = data / "automation-worker.log"
+    path = data / ("automation-worker.log" if source == "worker" else "automation-app.log")
     try:
         with path.open("rb") as stream:
             stat = os.fstat(stream.fileno())
@@ -148,6 +150,7 @@ def monitor(stop, data: Path, endpoint: str = ENDPOINT):
                 write_json(data / "cloud-diagnostics-status.json", {"approved": approved})
             if approved:
                 upload_once(data, token, device, endpoint)
+                upload_once(data, token, device, endpoint, source="app")
         except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
             approved = False
             try:
