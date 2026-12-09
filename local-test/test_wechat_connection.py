@@ -21,10 +21,41 @@ class WeChatConnectionTests(unittest.TestCase):
             READER_SETUP={"state": "ready", "pid": 41, "generation": "fixture", "retryAt": 0},
             STATUS_LOCK=Lock(), STATUS_PROBE_LOCK=Lock(), BACKGROUND_LOCK=Lock(), AUTOMATION_LOCK=Lock(),
             SDK_CHILD=None, BACKGROUND_INBOX={}, BACKGROUND_RECOVERY=None, AUTOMATION_STATUS={}, GROUP_WORKER_TOKEN="fixture-token",
-            AUTOMATION_PAUSED=Event(), WORKBENCH_EXIT=Event(),
+            AUTOMATION_PAUSED=Event(), WORKBENCH_EXIT=Event(), UIA_ACTIVATION_RETRY_AT=0.0,
+            SDK_WINDOW_LOCK=Lock(),
         ))
         self.enterContext(patch.object(server, "reader_files_current", return_value=True))
         self.worker_setup = self.enterContext(patch.object(server.threading, "Thread"))
+
+    def test_unreadable_single_window_is_activated_then_verified(self):
+        missing = {"windows": 0, "clientProcessIds": [41], "accessibilityCandidates": [41]}
+        with (patch.multiple(server, SDK=Path(__file__), DOTNET=Path(__file__)),
+              patch.object(server.time, "monotonic", return_value=200),
+              patch.object(server, "sdk_response", side_effect=[missing, {"state": "ACTIVATION_WRITTEN"}, self.initial]) as probe):
+            result = server.read_account(force=True)
+        self.assertEqual(result["windows"], 1)
+        self.assertEqual(probe.call_args_list[1].args, (("--activate-uia", "41"), 90))
+        self.assertEqual(probe.call_count, 3)
+
+    def test_ambiguous_or_paused_candidates_are_not_activated(self):
+        for candidates, paused in (([41, 63], False), ([41], True)):
+            if paused:
+                server.AUTOMATION_PAUSED.set()
+            missing = {"windows": 0, "clientProcessIds": [41], "accessibilityCandidates": candidates}
+            with (patch.multiple(server, SDK=Path(__file__), DOTNET=Path(__file__)),
+                  patch.object(server, "sdk_response", return_value=missing) as probe):
+                server.read_account(force=True)
+            probe.assert_called_once()
+
+    def test_failed_activation_is_rate_limited_and_never_assumed_connected(self):
+        missing = {"windows": 0, "clientProcessIds": [41], "accessibilityCandidates": [41]}
+        with (patch.multiple(server, SDK=Path(__file__), DOTNET=Path(__file__)),
+              patch.object(server.time, "monotonic", return_value=200),
+              patch.object(server, "sdk_response", side_effect=[missing, ValueError("failed"), missing]) as probe):
+            server.read_account(force=True)
+            server.read_account(force=True)
+        self.assertEqual(probe.call_count, 3)
+        self.assertTrue(server.STATUS_CACHE[1]["connectionChecking"])
 
     def test_short_misses_preserve_the_account_and_worker(self):
         missing = {"windows": 0, "clientProcessIds": [41]}

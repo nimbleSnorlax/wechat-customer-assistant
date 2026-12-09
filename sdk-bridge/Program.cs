@@ -8,8 +8,10 @@ using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Input;
 using FlaUI.UIA3;
 using Microsoft.Win32;
+using Microsoft.Extensions.DependencyInjection;
 using WeAutoCommon.Utils;
 using WeChatAuto.Components;
+using WeChatAuto.Services;
 using WeChatAuto.Utils;
 
 if (args is ["--group-worker", var port] && int.TryParse(port, out var portNumber))
@@ -22,6 +24,21 @@ if (args is ["--background-worker", var backgroundPort] && int.TryParse(backgrou
 }
 try
 {
+    if (args is ["--activate-uia", var targetPid] && int.TryParse(targetPid, out var uiaPid))
+    {
+        var candidates = WeChatWindows.AccessibilityCandidates();
+        if (candidates.Length != 1 || candidates[0] != uiaPid)
+            throw new InvalidOperationException("The WeChat window is no longer uniquely identifiable.");
+        using var services = WeAutomation.Initialize(new ServiceCollection(), options =>
+        {
+            options.ConfigureDesktopEnvironment = false;
+            options.IsForceOpenUITree = false;
+            options.EnableOCR = false;
+        }).BuildServiceProvider();
+        var result = services.GetRequiredService<ForceOpenUITree>().ForceOpen(uiaPid, checkOnly: false, verifyUia: false);
+        Console.WriteLine("WECHAT_RESULT " + JsonSerializer.Serialize(new { state = result.State }));
+        return 0;
+    }
     if (args is ["--open-wechat"] or ["--open-wechat-safely"])
     {
         var (opened, state) = WeChatWindows.Open();
@@ -558,6 +575,27 @@ internal static class WeChatWindows
     internal static int[] LoggedInProcesses() => ClientWindows(includeInactive: false)
         .Where(client => client.SignedIn != IntPtr.Zero).Select(client => client.ProcessId).ToArray();
 
+    internal static int[] AccessibilityCandidates()
+    {
+        var candidates = new List<int>();
+        foreach (var process in ClientProcesses())
+        {
+            using (process)
+            {
+                try
+                {
+                    var handle = WeChatAction.FindMainHwnd(process.Id);
+                    if (handle != IntPtr.Zero && IsWindowVisible(handle) && !IsIconic(handle)
+                        && GetWindowThreadProcessId(handle, out var owner) != 0 && owner == process.Id)
+                        candidates.Add(process.Id);
+                }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+        }
+        return candidates.ToArray();
+    }
+
     internal static object ConnectionStatus()
     {
         var clients = ClientWindows(includeInactive: true);
@@ -570,6 +608,7 @@ internal static class WeChatWindows
             windowHandle = detected?.SignedIn.ToInt64(),
             inForeground = detected is not null && GetForegroundWindow() == detected.SignedIn,
             clientProcessIds = clients.Select(client => client.ProcessId).ToArray(),
+            accessibilityCandidates = signedIn.Length == 0 ? AccessibilityCandidates() : Array.Empty<int>(),
             trayOnlyProcessIds = clients.Where(client => client.TrayOnly).Select(client => client.ProcessId).ToArray(),
             inactiveMainWindows = clients.Where(client => client.InactiveMainWindow != IntPtr.Zero)
                 .Select(client => new { processId = client.ProcessId, windowHandle = client.InactiveMainWindow.ToInt64() })

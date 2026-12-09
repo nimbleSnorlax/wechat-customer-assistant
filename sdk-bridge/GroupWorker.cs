@@ -91,9 +91,6 @@ internal static class GroupWorker
                 throw new InvalidOperationException("The local history account and current WeChat account do not match.");
             stage = "verify-contacts";
 
-            foreach (var assignment in config.Customers)
-                await VerifyContact(client, assignment.Adviser);
-
             var replyTargets = config.ReplyTargets.ToDictionary(item => item.Id, StringComparer.Ordinal);
             var repliesByName = config.ReplyTargets.ToDictionary(item => item.Name, StringComparer.Ordinal);
             var groupsByName = config.Customers.ToDictionary(item => item.Name, StringComparer.Ordinal);
@@ -854,21 +851,35 @@ internal static class GroupWorker
         var assignment = config.Customers.Single(person => person.Id == incoming.CustomerId);
         var target = assignment.Customer;
         var adviser = assignment.Adviser;
+        var traceId = TextHash(incoming.EventId)[..12];
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        void TraceGroup(string stage) => TraceWorker($"Worker stage: group-{stage} event={traceId} elapsed_ms={clock.ElapsedMilliseconds}.");
         if (config.BackgroundReceive)
         {
-            await VerifyContact(client, target);
+            TraceGroup("customer-check-started");
+            try { await VerifyContact(client, target); }
+            catch { TraceGroup("customer-check-failed"); throw; }
+            TraceGroup("customer-check-completed");
+            TraceGroup("message-check-started");
             if (!await IsLatestIncoming(api, client, target, incoming, stopping))
+            {
+                TraceGroup("message-check-changed");
                 throw new InvalidOperationException("The incoming message changed before group creation.");
+            }
+            TraceGroup("message-check-completed");
         }
+        TraceGroup("plan-started");
         using var response = await SendJson(api, "plan", new
         {
             incoming.CustomerId, incoming.EventId, incoming.Message, config.Revision
         }, stopping);
         response.EnsureSuccessStatusCode();
         var plan = (await response.Content.ReadFromJsonAsync<Decision>(cancellationToken: stopping))?.Plan;
-        if (plan is null) return false;
+        if (plan is null) { TraceGroup("plan-unavailable"); return false; }
+        TraceGroup("plan-ready");
         if (stopping.IsCancellationRequested || !await StillCurrent(api, config.Revision))
         {
+            TraceGroup("plan-cancelled");
             await Result(api, plan, "cancelled");
             if (config.BackgroundReceive)
                 throw new OperationCanceledException("WeChat window use is temporarily suspended.");
@@ -877,6 +888,7 @@ internal static class GroupWorker
 
         if (plan.AdviserId != adviser.Id)
         {
+            TraceGroup("plan-config-mismatch");
             await Result(api, plan, "cancelled");
             return true;
         }
@@ -888,8 +900,9 @@ internal static class GroupWorker
             await CreateGroupAndWelcome(client, target.Name, adviser.Name, plan.GroupName, plan.Welcome,
                 async () =>
                 {
-                    await VerifyContact(client, adviser);
+                    TraceGroup("customer-recheck-started");
                     await VerifyContact(client, target);
+                    TraceGroup("customer-recheck-completed");
                     return !config.BackgroundReceive || await IsLatestIncoming(api, client, target, incoming, stopping);
                 },
                 async () =>
@@ -913,35 +926,44 @@ internal static class GroupWorker
                     if (grant?.Allowed != true)
                         throw new OperationCanceledException("The group creation window is no longer available.");
                     creationGranted = true;
-                });
+                }, TraceGroup);
             if (config.BackgroundReceive && interrupted && !creationAttempted)
                 throw new OperationCanceledException("WeChat window use is temporarily suspended.");
         }
         catch (Exception error) when (config.BackgroundReceive && creationAttempted && DesktopInterrupted(error, stopping))
         {
             TraceWorkerError("group-delivery-unconfirmed", error);
+            // The uncertain group attempt is recorded and must not be repeated blindly.
+            // It did not complete the customer's reply, so allow the separate reply path
+            // to re-verify the configured contact and incoming message.
+            return false;
         }
         return true;
     }
 
     internal static async Task CreateGroupAndWelcome(WeChatClient client, string customer, string adviser,
         string requestedName, string welcome, Func<Task<bool>> prepareContacts, Func<Task<bool>> mayContinue,
-        Func<GroupProgress, Task> report, Func<Task>? beginCreation = null)
+        Func<GroupProgress, Task> report, Func<Task>? beginCreation = null, Action<string>? trace = null)
     {
         var listenerPaused = false;
         var actionGranted = false;
         var actionStarted = false;
         var created = false;
         var welcomeSent = false;
+        var phase = "prepare";
         try
         {
+            trace?.Invoke("prepare-started");
             await client.PauseMessageListener();
             listenerPaused = true;
             if (!await prepareContacts() || !await mayContinue())
             {
+                trace?.Invoke("prepare-cancelled");
                 await report(new("cancelled"));
                 return;
             }
+            trace?.Invoke("prepare-completed");
+            phase = "active-chat-check";
             var active = await client.GetTitle();
             if (active.Title != customer || active.HeaderType is not (ChatType.好友 or ChatType.企业微信))
                 throw new InvalidOperationException("The active conversation could not be verified.");
@@ -949,15 +971,27 @@ internal static class GroupWorker
             SupperMouseKey.CheckDesktopInput();
             if (beginCreation is not null)
             {
+                phase = "creation-permission";
+                trace?.Invoke("permission-started");
                 await beginCreation();
+                trace?.Invoke("permission-granted");
                 actionGranted = true;
                 if (await client.GetOnlyTitle() != customer)
                     throw new OperationCanceledException("The active conversation changed before group creation.");
                 SupperMouseKey.CheckDesktopInput();
             }
             actionStarted = true;
+            phase = "creation";
+            trace?.Invoke("creation-started");
             var create = await client.CreateOwnerChatGroup("", "", [adviser]);
-            if (!create.Success) throw new InvalidOperationException("Group creation not confirmed.");
+            if (!create.Success)
+            {
+                trace?.Invoke("creation-failed-" + GroupCreationFailure(create.Error));
+                throw new InvalidOperationException("Group creation not confirmed.");
+            }
+            trace?.Invoke("creation-action-completed");
+            phase = "members-check";
+            trace?.Invoke("members-check-started");
             var group = await client.GetTitle();
             if (group.HeaderType != ChatType.群聊 || string.IsNullOrWhiteSpace(group.Title))
                 throw new InvalidOperationException("The newly created group could not be identified.");
@@ -972,9 +1006,12 @@ internal static class GroupWorker
             if (verified is null || await client.GetOnlyTitle() != group.Title)
                 throw new InvalidOperationException("The exact three-person membership could not be verified.");
 
+            trace?.Invoke("members-check-completed");
             await report(new("created", verified, group.Title));
             created = true;
 
+            phase = "welcome";
+            trace?.Invoke("welcome-started");
             if (!await mayContinue() || HasVisibleGroupText(client, welcome)
                 || !await client.SendToActiveGroup(group.Title, welcome))
                 throw new InvalidOperationException("The group's welcome could not be safely delivered.");
@@ -995,15 +1032,20 @@ internal static class GroupWorker
             if (!welcomeSent)
                 throw new InvalidOperationException("Welcome message delivery could not be confirmed.");
             await report(new("welcomed"));
+            trace?.Invoke("welcome-confirmed");
 
+            phase = "rename";
+            trace?.Invoke("rename-started");
             if (!await mayContinue())
                 throw new InvalidOperationException("Group settings changed before renaming.");
             if (!await RenameVerifiedGroup(client, group.Title, requestedName, customer, adviser))
                 throw new InvalidOperationException("The requested group name could not be verified.");
             await report(new("completed", GroupName: requestedName));
+            trace?.Invoke("rename-completed");
         }
         catch
         {
+            trace?.Invoke("failed-" + phase);
             await report(new(welcomeSent ? "renameFailed" : created ? "welcomeFailed" : actionStarted ? "uncertain"
                 : actionGranted ? "notStarted" : "cancelled"));
             throw;
@@ -1013,6 +1055,24 @@ internal static class GroupWorker
             if (listenerPaused) await client.ResumeMessageListener();
         }
     }
+
+    internal static string GroupCreationFailure(string? error) => error switch
+    {
+        "无法唯一匹配应加入的联系人。" => "adviser-match-not-unique",
+        "未找到匹配的应加入联系人。" => "adviser-match-not-found",
+        "找到多个同名的应加入联系人。" => "adviser-match-ambiguous",
+        "联系人选择控件不可用。" => "adviser-toggle-unavailable",
+        "未能确认联系人已选中。" => "adviser-selection-unconfirmed",
+        "未找到联系人搜索结果。" => "adviser-search-results-missing",
+        "加好友入群时发生错误！" => "adviser-picker-missing",
+        "没有找到当前私聊的添加成员按钮。" => "add-member-button-missing",
+        "错误：没有发现 聊天信息 按钮，请检查原因！" => "chat-info-button-missing",
+        "错误：按钮名 完成 不能点击！" => "confirm-button-disabled",
+        "点击 完成 按钮出错！" => "confirm-button-missing",
+        "无法定位到发起群聊的好友。" => "customer-chat-not-found",
+        "当前私聊和发起群聊的好友不一致。" => "customer-chat-mismatch",
+        _ => "other"
+    };
 
     internal static async Task<bool> RenameVerifiedGroup(WeChatClient client, string currentName, string requestedName,
         string customer, string adviser)

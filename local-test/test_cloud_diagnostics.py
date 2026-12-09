@@ -12,6 +12,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cloud_diagnostics as cloud
 import release_update
+import server
 
 
 class CloudDiagnosticsTests(unittest.TestCase):
@@ -23,6 +24,68 @@ class CloudDiagnosticsTests(unittest.TestCase):
         self.assertIsNone(cloud.safe_line("not a timestamp"))
         self.assertIsNotNone(cloud.safe_line(prefix + "Inbox stage: queued-reply."))
         self.assertIsNotNone(cloud.safe_line(prefix + "Worker stage: account-verified."))
+
+    def test_group_diagnostics_upload_without_names_or_message_content(self):
+        prefix = "2026-12-09T12:30:00+08:00 "
+        events = ["customer-check-started", "customer-check-completed", "message-check-completed",
+                  "plan-ready", "creation-started", "creation-failed-adviser-match-not-found",
+                  "creation-failed-adviser-match-ambiguous", "members-check-completed",
+                  "welcome-confirmed", "rename-completed", "failed-prepare"]
+        lines = [prefix + f"Worker stage: group-{event} event=1a2b3c4d5e6f elapsed_ms=1234."
+                 for event in events]
+        with TemporaryDirectory() as directory:
+            data = Path(directory)
+            (data / "automation-worker.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            with patch.object(cloud, "post", return_value={"ok": True}) as send:
+                cloud.upload_once(data, "token", "device", "https://example.invalid")
+            self.assertEqual(send.call_args.args[1]["lines"], lines)
+            self.assertTrue(all(cloud.safe_line(line) for line in lines))
+
+    def test_detailed_events_never_include_message_or_unvalidated_fields(self):
+        with TemporaryDirectory() as directory, patch.object(server, "DATA", Path(directory)):
+            data = Path(directory)
+            (data / "cloud-diagnostics-enabled").touch()
+            server.app_diagnostic("model-first-finished", elapsed_ms=1780, version="0.1.76")
+            server.app_diagnostic("model-first-finished", elapsed_ms="private text", version="secret token")
+            server.app_diagnostic("private customer message")
+            lines = (data / "automation-app.log").read_text(encoding="ascii").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("elapsed_ms=1780 version=0.1.76", lines[0])
+            self.assertNotIn("private", " ".join(lines))
+            self.assertNotIn("secret", " ".join(lines))
+            self.assertTrue(all(cloud.safe_line(line) for line in lines))
+
+    def test_model_diagnostics_record_stages_without_content(self):
+        config = {"instruction": "", "mimicTone": True, "historyProfile": "", "tone": ""}
+        with TemporaryDirectory() as directory, patch.object(server, "DATA", Path(directory)):
+            data = Path(directory)
+            (data / "cloud-diagnostics-enabled").touch()
+            with patch.object(server, "request_model", side_effect=["<lookup>private query</lookup>", "正常回复"]) as model, \
+                 patch.object(server, "relevant_sections", return_value=[]):
+                result, _, _ = server.model_reply(config, "私人来信", [], False)
+            self.assertEqual(result, "正常回复")
+            prompt = model.call_args_list[0].args[1][0]["content"]
+            self.assertIn("不要无故道歉", prompt)
+            self.assertIn("依据当前对话和资料回答", prompt)
+            lines = (data / "automation-app.log").read_text(encoding="ascii")
+            for event in ("model-first-started", "model-first-finished", "model-search-requested",
+                          "model-search-empty", "model-rewrite-started", "model-rewrite-finished",
+                          "model-answer-rewrite"):
+                self.assertIn(event, lines)
+            self.assertIn("elapsed_ms=", lines)
+            self.assertNotIn("private", lines)
+            self.assertTrue(all(cloud.safe_line(line) for line in lines.splitlines()))
+
+    def test_reply_delay_question_uses_personal_context_without_inventing_excuses(self):
+        config = {"instruction": "", "mimicTone": True, "historyProfile": "", "tone": ""}
+        with patch.object(server, "request_model", return_value="抱歉，回晚了。") as model, \
+             patch.object(server, "app_diagnostic"):
+            answer, _, _ = server.model_reply(config, "为什么回复这么慢？", [], False)
+        self.assertEqual(answer, "抱歉，回晚了。")
+        prompt = model.call_args.args[1][0]["content"]
+        self.assertIn("不要说‘我不知道自己为什么回复慢’", prompt)
+        self.assertIn("没有可靠依据时不要编造", prompt)
+        self.assertIn("若还有其他问题，继续回答", prompt)
 
     def test_app_and_worker_logs_have_independent_cursors(self):
         with TemporaryDirectory() as directory:
@@ -94,13 +157,15 @@ class CloudDiagnosticsTests(unittest.TestCase):
                 event = {"body": json.dumps(payload), "headers": {"authorization": "Bearer " + bearer}}
                 return module.handler(event, None)
             line = "2026-12-09T12:30:00+08:00 Contact lookup: conversation not found."
-            payload = {"action": "upload", "device": device, "lines": [line]}
+            timing = "2026-12-09T12:30:00+08:00 Inbox stage: model-first-finished elapsed_ms=1780."
+            group = "2026-12-09T12:30:00+08:00 Worker stage: group-creation-failed-adviser-match-not-found event=1a2b3c4d5e6f elapsed_ms=1234."
+            payload = {"action": "upload", "device": device, "lines": [line, timing, group]}
             self.assertEqual(send(payload)["statusCode"], 403)
             devices.enabled = True
             self.assertEqual(send(payload, "b" * 64)["statusCode"], 403)
             self.assertEqual(send(payload | {"lines": ["2026-12-09T12:30:00+08:00 Message: hello"]})["statusCode"], 400)
             self.assertEqual(send(payload)["statusCode"], 200)
-            self.assertEqual([event["message"] for event in logs.events], [line])
+            self.assertEqual([event["message"] for event in logs.events], [line, timing, group])
 
 
 if __name__ == "__main__":

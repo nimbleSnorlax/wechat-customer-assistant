@@ -724,6 +724,22 @@ class BackgroundQueueTests(unittest.TestCase):
         with closing(server.database()) as db:
             self.assertFalse(server.existing_group_job(db, customer, customer))
 
+    def test_uncertain_group_preserves_queued_reply_and_blocks_repeat_group(self):
+        self.configure()
+        self.scan()
+        customer = self.people[0]
+        self.receive(customer, "A pending reply")
+        self.scan()
+        item = self.next()
+        with closing(server.database()) as db, db:
+            db.execute("INSERT INTO group_jobs VALUES ('fixture-group', ?, 'Expected name', 'creating')", (customer,))
+        server.finish_group_plan({"id": "fixture-group", "state": "uncertain"})
+        with closing(server.database()) as db:
+            self.assertTrue(server.existing_group_job(db, customer, customer))
+        plan = self.reply_plan(item)["plan"]
+        self.assertIsNotNone(plan)
+        self.assertTrue(server.begin_reply_delivery({"id": plan["id"], "revision": self.revision})["allowed"])
+
     def test_partial_history_merge_keeps_old_cards_and_manual_edits(self):
         self.configure(reply="model")
         with closing(server.database()) as db, db:

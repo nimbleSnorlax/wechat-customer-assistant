@@ -1,0 +1,62 @@
+--- a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+@@ -396,8 +396,12 @@
+                         var list = resultPaneRetry.Result.AsListBox();
+                         var items = list.FindAllChildren(cf => cf.ByControlType(ControlType.CheckBox));
+                         var exact = items.Where(item => item.Name.Trim().Equals(who.Trim(), StringComparison.Ordinal)).Take(2).ToArray();
+-                        if (exact.Length != 1 || exact[0].Patterns.Toggle.PatternOrDefault is not { } toggle)
+-                            return Result.Fail("无法唯一匹配应加入的联系人。");
++                        if (exact.Length == 0)
++                            return Result.Fail("未找到匹配的应加入联系人。");
++                        if (exact.Length != 1)
++                            return Result.Fail("找到多个同名的应加入联系人。");
++                        if (exact[0].Patterns.Toggle.PatternOrDefault is not { } toggle)
++                            return Result.Fail("联系人选择控件不可用。");
+                         if (toggle.ToggleState.Value != ToggleState.On)
+                         {
+                             SupperMouseKey.CheckDesktopInput();
+@@ -422,19 +426,36 @@
+         private Result __ClickAddGroupButton(UIA3Automation automation, string firstWho)
+         {
+-            var padButtonRetry = Retry.WhileNull(FindChatInfoButton, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
++            AutomationElement FindVisibleAdd() => _Client.MainWindow.FindFirstDescendant(cf =>
++                cf.ByControlType(ControlType.Button).And(cf.ByAutomationId("single_chat_member_add"))
++                    .And(cf.ByClassName("mmui::ChatMemberActionView"))) is { } button
++                && button.IsEnabled && !button.Properties.IsOffscreen.ValueOrDefault ? button : null;
++            void Activate(AutomationElement button)
++            {
++                SupperMouseKey.CheckDesktopInput();
++                if (button.Patterns.Invoke.TryGetPattern(out var invoke)) invoke.Invoke();
++                else button.Click();
++            }
++            // The member pane can already be open; clicking the info button again closes it.
++            var existing = FindVisibleAdd();
++            if (existing != null)
++            {
++                Activate(existing);
++                return Result.Ok();
++            }
++            var padButtonRetry = Retry.WhileNull(() =>
++            {
++                var button = FindChatInfoButton();
++                return button != null && button.IsEnabled && !button.Properties.IsOffscreen.ValueOrDefault ? button : null;
++            }, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
+             if (padButtonRetry.Success)
+             {
+                 var padButton = padButtonRetry.Result;
+-                padButton.Click();  //打开侧边栏
++                Activate(padButton);  //打开侧边栏
+                 RandomWait.Wait(600, 1500);
+-                var add = Retry.WhileNull(() => _Client.MainWindow.FindFirstDescendant(cf =>
+-                        cf.ByControlType(ControlType.Button).And(cf.ByAutomationId("single_chat_member_add"))
+-                            .And(cf.ByClassName("mmui::ChatMemberActionView"))),
+-                    TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
++                var add = Retry.WhileNull(FindVisibleAdd, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
+                 if (!add.Success)
+                     return Result.Fail("没有找到当前私聊的添加成员按钮。");
+-                SupperMouseKey.CheckDesktopInput();
+-                add.Result.Click();
++                Activate(add.Result);
+                 return Result.Ok();
+             }
+             return Result.Fail("错误：没有发现 聊天信息 按钮，请检查原因！");

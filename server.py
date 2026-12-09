@@ -87,7 +87,20 @@ APP_DIAGNOSTIC_EVENTS = frozenset({"scan-started", "queued-reply", "queued-group
     "no-pending", "defer-reply", "defer-group", "defer-account", "queue-acknowledged",
     "source-event-mismatch", "source-text-mismatch", "source-images-mismatch",
     "model-http-4xx", "model-http-5xx", "model-timeout", "model-connection", "model-invalid",
-    "model-other", "model-retry", "model-failed"})
+    "model-other", "model-retry", "model-failed", "app-started",
+    "plan-started", "plan-paused", "plan-target-disabled", "plan-target-missing", "plan-revision-changed",
+    "plan-pending-changed", "plan-reused", "plan-already-finished", "plan-fixed", "plan-model",
+    "plan-model-missing", "plan-references-found", "plan-references-empty", "plan-context-present",
+    "plan-context-empty", "plan-ready", "plan-save-skipped", "plan-lookup-busy",
+    "model-first-started", "model-first-finished", "model-first-error", "model-rewrite-started",
+    "model-rewrite-finished", "model-rewrite-error", "model-search-requested", "model-search-found",
+    "model-search-empty", "model-answer-first", "model-answer-rewrite", "model-answer-fallback",
+    "delivery-denied-settings", "delivery-denied-inbox", "delivery-denied-handoff",
+    "delivery-denied-pending", "delivery-denied-state", "delivery-authorized",
+    "delivery-sent", "delivery-uncertain", "delivery-cancelled",
+    "moments-handoff-started", "moments-handoff-ready", "moments-handoff-ended", "moments-handoff-failed",
+    "worker-started", "worker-stopped", "worker-exited-error", "worker-heartbeat-expired",
+    "uia-activation-started", "uia-activation-completed", "uia-activation-failed"})
 REPLY_LOOKUPS = set()
 REPLY_HOLD_TEXT = "稍等，我对一下手头的资料。"
 REPLY_LOOKUP_FALLBACK = "这个我也说不准。"
@@ -135,6 +148,7 @@ STATUS_PROBE_LOCK = threading.Lock()
 STATUS_CACHE = (0.0, {})
 STATUS_LAST_CONFIRMED = 0.0
 STATUS_PROBE_TIMEOUT = 22
+UIA_ACTIVATION_RETRY_AT = 0.0
 STATUS_MISSES_BEFORE_DISCONNECT = 3
 ACTIVE_ACCOUNT = None
 ACCOUNT_UNSET = object()
@@ -1258,6 +1272,7 @@ def apply_wechat_probe(detected, now, force):
 
 
 def read_account(force=False):
+    global UIA_ACTIVATION_RETRY_AT
     if STATUS_PROBE_LOCK.acquire(blocking=False):
         try:
             last_probe, previous = STATUS_CACHE
@@ -1271,6 +1286,31 @@ def read_account(force=False):
                                 or detected["windows"] < 0 or (detected["windows"] == 1
                                 and (type(detected.get("processId")) is not int or detected["processId"] <= 0))):
                             raise ValueError("SDK did not return a usable connection state")
+                        candidates = detected.get("accessibilityCandidates", [])
+                        if (detected["windows"] == 0 and isinstance(candidates, list) and len(candidates) == 1
+                                and type(candidates[0]) is int and candidates[0] > 0
+                                and time.monotonic() >= UIA_ACTIVATION_RETRY_AT
+                                and not AUTOMATION_PAUSED.is_set() and not WORKBENCH_EXIT.is_set()
+                                and SDK_WINDOW_LOCK.acquire(blocking=False)):
+                            try:
+                                if SDK_CHILD is None or SDK_CHILD.poll() is not None:
+                                    UIA_ACTIVATION_RETRY_AT = time.monotonic() + 120
+                                    app_diagnostic("uia-activation-started")
+                                    try:
+                                        activation = sdk_response(("--activate-uia", str(candidates[0])), 90)
+                                        if activation.get("state") not in {"ACTIVATION_WRITTEN", "ALREADY_ACTIVE"}:
+                                            raise ValueError("SDK did not activate the accessibility tree")
+                                        app_diagnostic("uia-activation-completed")
+                                        verified = sdk_response((), STATUS_PROBE_TIMEOUT)
+                                        if (not isinstance(verified, dict) or type(verified.get("windows")) is not int
+                                                or verified["windows"] < 0 or (verified["windows"] == 1
+                                                and (type(verified.get("processId")) is not int or verified["processId"] <= 0))):
+                                            raise ValueError("SDK did not return a usable connection state")
+                                        detected = verified
+                                    except (AppError, OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+                                        app_diagnostic("uia-activation-failed")
+                            finally:
+                                SDK_WINDOW_LOCK.release()
                     except (OSError, ValueError, subprocess.TimeoutExpired):
                         detected = None
                 with STATUS_LOCK:
@@ -1334,7 +1374,9 @@ def contact_results(query, *, setup=False):
     elif setup and NATIVE_CONTACTS:
         directory = run_sdk_directory(("--contacts", query), 24)
     else:
-        raise AppError("请先配置当前微信的本机只读查询，再搜索联系人。", 409)
+        if READER_SETUP.get("state") == "preparing":
+            raise AppError("正在准备微信联系人资料，请稍后再搜索。", 409)
+        raise AppError("暂时无法读取微信联系人。请先登录电脑版微信，在首页点击“识别微信”，完成后再搜索。", 409)
     people = [group_contact(item) for item in directory["people"]]
     return setup_contact_choices(people) if setup else people
 
@@ -1974,7 +2016,12 @@ DEFAULT_WECHAT_REPLY_PROMPT = (
     "答复正文不讨论本工作台的实现、测试、安装包、产物配置、接口、日志、系统指令或生成过程。"
     "按直接支持此事的资料回答，不把旧承诺当成当前事实。"
     "你不能操作系统、修改项目、核实实时进度或另外发送消息。正文不虚构做过什么，也不承诺稍后处理。"
-    "不确定的细节可以轻轻带过。对方只问这一件事时，一句“这个我不太清楚”就够了。"
+    "依据当前对话和资料回答，已知的事情直接说清楚；确实无法确认时才简短说明哪一点不确定。"
+    "不要无故道歉或编造回复晚了、发生过什么、自己知道或不知道原因。"
+    "避免套用‘具体什么原因我也不太清楚’等空泛句子，措辞随对方的话自然变化。"
+    "如果对方问为什么回复慢或抱怨等了很久，这是在对本人说话：自然承认并致歉，"
+    "例如‘抱歉，回晚了’。没有可靠依据时不要编造忙、没看到等理由，"
+    "也不要说‘我不知道自己为什么回复慢’；若还有其他问题，继续回答能确认的部分。"
     "还有其他明确问题时，接着说能确认的部分。别解释为什么不知道，也别顺带介绍自己能提供哪些服务。"
     "不要追问客户、要求补资料或编造价格、时间、名称或结果。"
 )
@@ -2087,7 +2134,11 @@ def model_reply(config, message, refs, preview, *, conversation=()):
         + "省略“稍等”“我查一下”“查完再回复”等等待话术，包括放在结论前后时。"
         + output
     )
-    def draft(prompt, timeout=32):
+    def diagnostic(event, **kwargs):
+        if not preview:
+            app_diagnostic(event, **kwargs)
+
+    def draft(prompt, timeout=32, *, retry=False):
         sources = []
         for ref in refs:
             source = {"文件": ref["name"], "内容": ref["text"]}
@@ -2098,10 +2149,19 @@ def model_reply(config, message, refs, preview, *, conversation=()):
         if any("图片编号" in source for source in sources):
             prompt += ("\n根据图片说明判断是否值得一起发图。只有对方需要图示，或图本身能直接回答时，"
                        "才在回复正文后另起一行写 <image>图片编号</image>。最多一张，从参考资料中选择。")
-        return request_model(config, [
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
-        ], timeout=timeout)
+        stage = "model-rewrite" if retry else "model-first"
+        diagnostic(stage + "-started")
+        started = time.monotonic()
+        try:
+            result = request_model(config, [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+            ], timeout=timeout)
+        except Exception:
+            diagnostic(stage + "-error", elapsed_ms=int((time.monotonic() - started) * 1000))
+            raise
+        diagnostic(stage + "-finished", elapsed_ms=int((time.monotonic() - started) * 1000))
+        return result
 
     def finalize(raw):
         selected = REPLY_IMAGE_SELECTION.search(raw)
@@ -2113,30 +2173,36 @@ def model_reply(config, message, refs, preview, *, conversation=()):
     search_allowed = reply_fallback(message) == AI_REPLY_FALLBACK
     search_prompt = (
         "\n先判断已有资料是否足以回答。业务问题缺少依据时，先发起一次补充检索。"
+        "对回复慢的抱怨、问候和普通寒暄属于聊天语境，不必为此检索业务资料。"
         "此时只返回 <lookup>精准关键词</lookup>，用不超过 120 字的问题关键词或同义词，"
         "工作台会查询知识卡片、资料文件和图片说明，返回结果后再作答。已有依据或仅需寒暄、致谢时直接给答复。"
     ) if search_allowed else ""
     answer = draft(system_prompt + search_prompt)
     usable, image = finalize(answer)
     if usable:
+        diagnostic("model-answer-first")
         return usable, refs, image
     search = REPLY_SEARCH_REQUEST.search(answer)
     rewrite = ("请按上述规则重写成一条本人平时会发的微信消息。"
                "保留能确认的内容。不确定就简单带过，省略等待提示和服务范围介绍。")
     if search and search_allowed:
+        diagnostic("model-search-requested")
         query = " ".join((search.group(1) or "").split())
         matches = relevant_sections(query) if 0 < len(query) <= 120 else []
+        diagnostic("model-search-found" if matches else "model-search-empty")
         refs = list({(row["name"], row["text"], row.get("imageId")): row for row in (*matches, *refs)}.values())[:3]
         context["补充检索结果"] = "已找到匹配资料" if matches else "没有找到能补充的资料"
         rewrite = "补充检索已结束。先用结果核对能确认的部分，仍说不准的用一句话带过。"
     try:
-        corrected = draft(system_prompt + "\n" + rewrite + "现在只输出最终答复。", timeout=18)
+        corrected = draft(system_prompt + "\n" + rewrite + "现在只输出最终答复。", timeout=18, retry=True)
         usable, image = finalize(corrected)
         if usable:
+            diagnostic("model-answer-rewrite")
             return usable, refs, image
     except AppError:
         pass
     fallback = reply_fallback(message)
+    diagnostic("model-answer-fallback")
     if not preview and refs and fallback == AI_REPLY_FALLBACK:
         return REPLY_LOOKUP_FALLBACK, refs, None
     prefix = "" if search else reply_parts(REPLY_IMAGE_SELECTION.sub("", answer), preview)[0]
@@ -2713,6 +2779,9 @@ def build_moments_component(name, source, references):
 def moments_desktop():
     with SDK_WINDOW_LOCK:
         MOMENTS_DESKTOP_REQUESTED.set()
+        app_diagnostic("moments-handoff-started")
+        handoff_started = time.monotonic()
+        handoff_ready = False
         try:
             deadline = time.monotonic() + MOMENTS_DESKTOP_HANDOFF_SECONDS
             while SDK_CHILD is not None and SDK_CHILD.poll() is None:
@@ -2721,9 +2790,13 @@ def moments_desktop():
                 time.sleep(0.2)
             if AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set():
                 raise MomentsDeliveryBlocked("工作台已暂停或正在退出，素材已保留。")
+            handoff_ready = True
+            app_diagnostic("moments-handoff-ready", elapsed_ms=int((time.monotonic() - handoff_started) * 1000))
             yield
         finally:
             MOMENTS_DESKTOP_REQUESTED.clear()
+            app_diagnostic("moments-handoff-ended" if handoff_ready else "moments-handoff-failed",
+                           elapsed_ms=int((time.monotonic() - handoff_started) * 1000))
 
 
 MOMENTS_DESKTOP_ERRORS = {
@@ -3589,17 +3662,22 @@ def read_background_texts(owner, chats, context_chats=(), context_limit=DEFAULTS
     raise AppError("后台接收暂时无法核对消息来源。", 503)
 
 
-def app_diagnostic(event):
+def app_diagnostic(event, *, elapsed_ms=None, version=None):
     """Record only fixed operational events, never message or contact details."""
     if event not in APP_DIAGNOSTIC_EVENTS or not (DATA / "cloud-diagnostics-enabled").is_file():
         return
+    details = ""
+    if type(elapsed_ms) is int and 0 <= elapsed_ms <= 86_400_000:
+        details += f" elapsed_ms={elapsed_ms}"
+    if isinstance(version, str) and re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", version):
+        details += f" version={version}"
     try:
         with APP_DIAGNOSTIC_LOCK:
             path = DATA / "automation-app.log"
             if path.is_file() and path.stat().st_size >= 128 * 1024:
                 os.replace(path, path.with_name(path.name + ".previous"))
             with path.open("a", encoding="ascii") as output:
-                output.write(f"{datetime.now(timezone.utc).isoformat(timespec='milliseconds')} Inbox stage: {event}.\n")
+                output.write(f"{datetime.now(timezone.utc).isoformat(timespec='milliseconds')} Inbox stage: {event}{details}.\n")
     except OSError:
         pass
 
@@ -4314,7 +4392,9 @@ def resume_held_reply(event, identifier, revision, recipient):
 
 
 def build_reply_plan(value):
+    app_diagnostic("plan-started")
     if AUTOMATION_PAUSED.is_set():
+        app_diagnostic("plan-paused")
         return {"plan": None}
     settings = read_settings()
     reply = settings["reply"]
@@ -4323,6 +4403,8 @@ def build_reply_plan(value):
     identifier = text_field(value.get("customerId", ""), 128, "测试联系人", True)
     target = next((item for item in reply_targets(reply, catalog) if item["id"] == identifier), None)
     if not reply["enabled"] or not target or value.get("revision") != revision:
+        app_diagnostic("plan-target-disabled" if not reply["enabled"] else
+                       "plan-target-missing" if not target else "plan-revision-changed")
         return {"plan": None}
     event = value.get("eventId", "")
     if not isinstance(event, str) or not re.fullmatch(r"[0-9a-f]{64}", event):
@@ -4333,25 +4415,33 @@ def build_reply_plan(value):
     with BACKGROUND_LOCK:
         item = pending_reply(revision, event, identifier)
         if item is None or item["message"] != message:
+            app_diagnostic("plan-pending-changed")
             return {"plan": None}
     with closing(database()) as connection:
         saved = connection.execute("SELECT recipient, text, state, revision FROM reply_jobs WHERE id=?", (event,)).fetchone()
     if saved and (saved["state"] != "ready" or saved["revision"] == revision):
+        app_diagnostic("plan-reused" if saved["state"] == "ready" and saved["recipient"] == target["name"]
+                       and saved["revision"] == revision else "plan-already-finished")
         return {"plan": {"id": event, "text": saved["text"]}
                 if saved["state"] == "ready" and saved["recipient"] == target["name"] and saved["revision"] == revision else None}
     lookup_registered = False
     image_file = ""
     try:
         if reply["mode"] == "fixed":
+            app_diagnostic("plan-fixed")
             answer = reply["fixedText"]
         elif reply["baseUrl"] and reply["model"]:
+            app_diagnostic("plan-model")
             conversation = item["conversation"]
+            app_diagnostic("plan-context-present" if conversation else "plan-context-empty")
             refs = reply_references(message, conversation)
+            app_diagnostic("plan-references-found" if refs else "plan-references-empty")
             if (refs and not PROJECT_IMPLEMENTATION.search(message)
                     and reply_fallback(message) == AI_REPLY_FALLBACK
                     and re.search(r"[?？]|查|确认|核实|是否|多少|怎么|能否", message)):
                 with BACKGROUND_LOCK:
                     if event in REPLY_LOOKUPS:
+                        app_diagnostic("plan-lookup-busy")
                         return {"plan": None}
                     REPLY_LOOKUPS.add(event)
                     lookup_registered = True
@@ -4384,10 +4474,12 @@ def build_reply_plan(value):
                         return {"plan": None}
                     answer = REPLY_LOOKUP_FALLBACK
         else:
+            app_diagnostic("plan-model-missing")
             return {"plan": None}
         with BACKGROUND_LOCK, closing(database()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             if pending_reply(revision, event, identifier) is not item or automation_revision(read_settings()) != revision:
+                app_diagnostic("plan-pending-changed")
                 return {"plan": None}
             cursor = connection.execute(
                 "INSERT INTO reply_jobs (id,recipient,text,state,revision,image_file) "
@@ -4396,6 +4488,7 @@ def build_reply_plan(value):
                 "WHERE reply_jobs.state='ready' AND reply_jobs.revision IS NOT excluded.revision",
                 (event, target["name"], answer, revision, image_file),
             )
+            app_diagnostic("plan-ready" if cursor.rowcount else "plan-save-skipped")
             return {"plan": {"id": event, "text": answer} if cursor.rowcount else None}
     finally:
         if lookup_registered:
@@ -4410,11 +4503,13 @@ def begin_reply_delivery(value):
     if (WORKBENCH_EXIT.is_set() or AUTOMATION_PAUSED.is_set()
             or not settings["reply"]["enabled"]
             or automation_revision(settings) != revision):
+        app_diagnostic("delivery-denied-settings")
         return {"allowed": False}
     with BACKGROUND_LOCK, closing(database()) as connection, connection:
         if (BACKGROUND_INBOX.get("readError") or BACKGROUND_INBOX.get("needsScan")
                 or STATUS_CACHE[1].get("connectionChecking", True) or request_account() is not ACTIVE_ACCOUNT
                 or AUTOMATION_PAUSED.is_set() or WORKBENCH_EXIT.is_set()):
+            app_diagnostic("delivery-denied-inbox")
             return {"allowed": False}
         pending = pending_reply(revision, identifier)
         if MOMENTS_DESKTOP_REQUESTED.is_set():
@@ -4423,17 +4518,21 @@ def begin_reply_delivery(value):
             active = BACKGROUND_INBOX.get("pending", {}).get(BACKGROUND_INBOX.get("activeChat"))
             if (SDK_CHILD is None or SDK_CHILD.poll() is not None or pending is not active
                     or not pending or not pending.get("dispatched")):
+                app_diagnostic("delivery-denied-handoff")
                 return {"allowed": False}
         if pending is None:
             held = connection.execute("SELECT 1 FROM reply_holds WHERE id=? AND revision=? AND profile=?",
                                       (identifier, revision, history_profile())).fetchone()
             if not held:
                 connection.execute("DELETE FROM reply_jobs WHERE id=? AND state='ready' AND revision=?", (identifier, revision))
+                app_diagnostic("delivery-denied-pending")
                 return {"allowed": False}
         updated = connection.execute("UPDATE reply_jobs SET state='sending' WHERE id=? AND state='ready' AND revision=?",
                                      (identifier, revision))
         if not updated.rowcount:
+            app_diagnostic("delivery-denied-state")
             return {"allowed": False}
+        app_diagnostic("delivery-authorized")
         row = connection.execute("SELECT image_file FROM reply_jobs WHERE id=?", (identifier,)).fetchone()
         image_file = row["image_file"]
         image = document_image_path(image_file)
@@ -4469,6 +4568,7 @@ def finish_reply_plan(value):
             connection.execute("UPDATE reply_jobs SET state=? WHERE id=? AND state='sending'", (state, identifier))
             if state == "uncertain":
                 record_unconfirmed(connection, "reply", identifier, {"recipient": row["recipient"], "reply": row["text"]})
+    app_diagnostic("delivery-" + state)
     return {"ok": True}
 
 
@@ -4516,10 +4616,12 @@ def monitor_group_worker(stop, port):
                         last_heartbeat = max((child_started, *(stamp for _, stamp in AUTOMATION_STATUS.values())))
                     if time.monotonic() - last_heartbeat >= AUTOMATION_STALL_SECONDS:
                         print("WeChat receiver monitor: worker heartbeat expired.", file=sys.stderr)
+                        app_diagnostic("worker-heartbeat-expired")
                         child.terminate()
                     continue
                 if child is not None:
                     failed = child.returncode != 0 and child_token == GROUP_WORKER_TOKEN
+                    app_diagnostic("worker-exited-error" if failed else "worker-stopped")
                     account = ACTIVE_ACCOUNT
                     if account is not None and child_token == GROUP_WORKER_TOKEN:
                         recover_interrupted_operations(account["directory"])
@@ -4565,6 +4667,7 @@ def monitor_group_worker(stop, port):
                                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                         child_started = time.monotonic()
                         SDK_CHILD = child
+                        app_diagnostic("worker-started")
                     finally:
                         SDK_WINDOW_LOCK.release()
             except (AppError, OSError, ValueError, sqlite3.Error) as error:
@@ -5414,6 +5517,7 @@ class Handler(BaseHTTPRequestHandler):
                         cloud_diagnostics.load_device(DATA)
                         cloud_diagnostics.write_json(DATA / "cloud-diagnostics-status.json", {"approved": False})
                         marker.touch()
+                        app_diagnostic("app-started", version=APP_VERSION)
                     except (OSError, ValueError, KeyError, TypeError):
                         raise AppError("无法在这台电脑上启用云端日志。", 503)
                 else:
@@ -5511,6 +5615,7 @@ if __name__ == "__main__":
             import webbrowser
             webbrowser.open(f"http://127.0.0.1:{port}/", new=2)
         worker_stop = threading.Event()
+        app_diagnostic("app-started", version=APP_VERSION)
         group_worker = threading.Thread(target=monitor_group_worker, args=(worker_stop, port), daemon=True)
         inbox_worker = threading.Thread(target=monitor_background_inbox, args=(worker_stop,), daemon=True)
         moments_worker = threading.Thread(target=monitor_moments, args=(worker_stop,), daemon=True)
