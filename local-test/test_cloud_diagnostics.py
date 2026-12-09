@@ -31,7 +31,8 @@ class CloudDiagnosticsTests(unittest.TestCase):
         events = ["customer-check-started", "customer-check-completed", "message-check-completed",
                   "plan-ready", "creation-started", "creation-failed-adviser-match-not-found",
                   "creation-failed-adviser-match-ambiguous", "members-check-completed",
-                  "welcome-confirmed", "rename-completed", "failed-prepare"]
+                  "welcome-confirmed", "rename-completed", "failed-prepare",
+                  "failure-reason-button-chat-info-hit-test-failed", "failure-reason-no-clickable-point"]
         lines = [prefix + f"Worker stage: group-{event} event=1a2b3c4d5e6f elapsed_ms=1234."
                  for event in events]
         with TemporaryDirectory() as directory:

@@ -1242,9 +1242,13 @@ internal static class GroupWorker
             await report(new("completed", GroupName: requestedName));
             trace?.Invoke("rename-completed");
         }
-        catch
+        catch (Exception error)
         {
             trace?.Invoke("failed-" + phase);
+            // Emit a separate allowlisted diagnostic before reporting the failure.
+            // Stack-frame names can contain characters rejected by cloud filtering,
+            // and reporting itself can fail before the outer handler logs the error.
+            trace?.Invoke("failure-reason-" + GroupCreationException(error));
             await report(new(GroupFailureState(actionGranted, actionStarted, created, welcomeSent)));
             throw;
         }
@@ -1257,6 +1261,19 @@ internal static class GroupWorker
     internal static string GroupFailureState(bool actionGranted, bool confirmationAttempted, bool created, bool welcomeSent) =>
         welcomeSent ? "renameFailed" : created ? "welcomeFailed" : confirmationAttempted ? "uncertain"
         : actionGranted ? "notStarted" : "cancelled";
+
+    internal static string GroupCreationException(Exception error) => GroupButtonFailure(error.Message)
+        ?? error.GetType().Name switch
+        {
+            "NoClickablePointException" => "no-clickable-point",
+            "ElementNotAvailableException" => "element-unavailable",
+            "COMException" => "automation-com-error",
+            "InvalidOperationException" => "invalid-operation",
+            "OperationCanceledException" or "TaskCanceledException" => "operation-cancelled",
+            "TimeoutException" => "timeout",
+            "HttpRequestException" => "local-request-failed",
+            _ => "other"
+        };
 
     internal static string GroupCreationFailure(string? error) => error switch
     {

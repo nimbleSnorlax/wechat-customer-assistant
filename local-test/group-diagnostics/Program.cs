@@ -79,6 +79,19 @@ foreach (var (error, expected) in buttonCases)
         throw new InvalidOperationException($"Button failure classification mismatch: {expected}");
 Console.WriteLine($"Group button diagnostics: {buttonCases.Length} cases passed.");
 
+var groupException = worker.GetMethod("GroupCreationException", BindingFlags.Static | BindingFlags.NonPublic)!;
+var exceptionCases = new (Exception Error, string Expected)[]
+{
+    (new InvalidOperationException("建群打开聊天信息：按钮被遮挡或无法确认点击位置。"), "button-chat-info-hit-test-failed"),
+    (new InvalidOperationException("private customer name"), "invalid-operation"),
+    (new TimeoutException("private message"), "timeout"),
+    (new Exception("private message"), "other")
+};
+foreach (var (error, expected) in exceptionCases)
+    if (!Equals(groupException.Invoke(null, [error]), expected))
+        throw new InvalidOperationException($"Creation exception classification mismatch: {expected}");
+Console.WriteLine($"Group creation exceptions: {exceptionCases.Length} cases passed.");
+
 var inviteFailure = worker.GetMethod("GroupInvitationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
 var invitationCases = new (string? Error, string Expected)[]
 {
