@@ -10,6 +10,68 @@ using WeChatAuto.Utils;
 using WeAutoCommon.Models;
 using WeAutoCommon.Enums;
 
+// Inspect the current test picker without selecting a contact or submitting it.
+if (args.Length == 3 && args[0] == "--picker-contact-probe")
+{
+    DpiProbe.EnablePerMonitorDpi();
+    using var automation = new UIA3Automation();
+    var picker = automation.FromHandle(new IntPtr(long.Parse(args[1])));
+    var list = picker.FindFirstDescendant(cf => cf.ByAutomationId("sp_search_result_list"));
+    var matches = list?.FindAllChildren(cf => cf.ByControlType(ControlType.CheckBox))
+        .Where(x => x.Name == args[2]).ToArray() ?? [];
+    Console.WriteLine($"matchCount={matches.Length}; picker={picker.BoundingRectangle}; pickerHandle={picker.Properties.NativeWindowHandle.ValueOrDefault}; list={list?.BoundingRectangle}");
+    if (matches.Length == 1)
+    {
+        var match = matches[0];
+        Console.WriteLine($"bounds={match.BoundingRectangle}; class={match.ClassName}; enabled={match.IsEnabled}; offscreen={match.Properties.IsOffscreen.ValueOrDefault}");
+        try { Console.WriteLine($"clickablePoint={match.GetClickablePoint()}"); }
+        catch (Exception ex) { Console.WriteLine($"clickableError={ex.GetType().Name}"); }
+        var bounds = match.BoundingRectangle;
+        try { Console.WriteLine($"centerHit={automation.FromPoint(new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2)).ControlType}"); }
+        catch (Exception ex) { Console.WriteLine($"centerHitError={ex.GetType().Name}; hr={unchecked((uint)ex.HResult):X8}"); }
+        for (var node = match; node is not null; node = node.GetParent())
+        {
+            Console.WriteLine($"ancestor={node.ControlType}; class={node.ClassName}; bounds={node.BoundingRectangle}");
+            if (node.Equals(picker)) break;
+        }
+        var center = new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+        var verify = typeof(OwnerGroup).GetMethod("VerifyPickerContactPoint", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var valid = (string)verify.Invoke(null, [picker, list, match, args[2], center])!;
+        var wrongName = (string)verify.Invoke(null, [picker, list, match, args[2] + "_invalid", center])!;
+        var outside = (string)verify.Invoke(null, [picker, list, match, args[2], new Point(bounds.Right + 1, center.Y)])!;
+        Console.WriteLine($"pointChecks valid={valid}; wrongName={wrongName}; outside={outside}");
+        if (valid != "ok" || wrongName != "match" || outside == "ok") Environment.ExitCode = 1;
+        foreach (var e in picker.FindAllDescendants().Where(e => !e.Properties.IsOffscreen.ValueOrDefault && e.BoundingRectangle.Contains(center)))
+            Console.WriteLine($"overlap={e.ControlType}; class={e.ClassName}; bounds={e.BoundingRectangle}");
+    }
+    return;
+}
+
+// Exercise the product's contact selection without confirming or creating a group.
+if (args.Length == 4 && args[0] == "--select-picker-test")
+{
+    DpiProbe.EnablePerMonitorDpi();
+    var pid = int.Parse(args[1]);
+    var bridge = Assembly.Load("WeChatBridge");
+    var windowsType = bridge.GetType("WeChatWindows", throwOnError: true)!;
+    var foreground = windowsType.GetMethods(BindingFlags.Static | BindingFlags.NonPublic)
+        .Single(method => method.Name == "IsForeground" && method.GetParameters().Length == 1);
+    SupperMouseKey.CanUseDesktopInput = () => (bool)foreground.Invoke(null, [pid])!;
+    SupperMouseKey.CheckDesktopInput();
+    using var automation = new UIA3Automation();
+    var picker = automation.FromHandle(new IntPtr(long.Parse(args[2])));
+    var list = picker.FindFirstDescendant(cf => cf.ByAutomationId("sp_search_result_list"))
+        ?? throw new InvalidOperationException("The search results are missing.");
+    var matches = list.FindAllChildren(cf => cf.ByControlType(ControlType.CheckBox))
+        .Where(x => x.Name == args[3]).ToArray();
+    if (matches.Length != 1) throw new InvalidOperationException("The authorized adviser must match uniquely.");
+    var method = typeof(OwnerGroup).GetMethod("SelectPickerContact", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var result = (Result)method.Invoke(null, [picker, list, matches[0], args[3]])!;
+    Console.WriteLine($"selectionVerified={result.Success}; error={result.Error}");
+    if (!result.Success) Environment.ExitCode = 1;
+    return;
+}
+
 // Exercise the product's real picker-opening step only. No contact is selected
 // and no group confirmation or message sending is performed.
 if (args.Length == 3 && args[0] == "--open-picker-test")
@@ -206,6 +268,10 @@ var cases = new (string? Error, string Expected)[]
     ("找到多个同名的应加入联系人。", "adviser-match-ambiguous"),
     ("联系人选择控件不可用。", "adviser-toggle-unavailable"),
     ("未能确认联系人已选中。", "adviser-selection-unconfirmed"),
+    ("联系人位置核验失败：overlap", "adviser-point-overlap"),
+    ("联系人位置核验失败：foreground", "adviser-point-foreground"),
+    ("联系人位置复核失败。", "adviser-point-final-check"),
+    ("联系人位置核验失败：客户隐私", "other"),
     ("没有找到当前私聊的添加成员按钮。", "add-member-button-missing"),
     ("未打开联系人选择窗口。", "member-picker-missing"),
     ("选择联系人窗口已经打开。", "member-picker-already-open"),

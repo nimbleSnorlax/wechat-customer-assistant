@@ -1,0 +1,118 @@
+diff --git a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+index 557b651..de5d54a 100644
+--- a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+@@ -526,6 +526,89 @@ namespace WeChatAuto.Components
+             _Client.MainWindow.FindFirstDescendant(cf => cf.ByControlType(ControlType.Window)
+                 .And(cf.ByClassName("mmui::SessionPickerWindow")));
+ 
++        // Qt may report no clickable point even for a visible search result.
++        // Only use its center after validating the unique, exact result, the
++        // foreground picker, its ancestor clipping and all overlapping controls.
++        private static string VerifyPickerContactPoint(AutomationElement picker, AutomationElement list,
++            AutomationElement target, string name, System.Drawing.Point point)
++        {
++            try
++            {
++                if (picker == null || list == null || target == null) return "missing";
++                var handle = picker.Properties.NativeWindowHandle.ValueOrDefault;
++                if (handle == IntPtr.Zero) return "picker-handle";
++                if (picker.ClassName != "mmui::SessionPickerWindow" ||
++                    picker.Properties.IsOffscreen.ValueOrDefault) return "picker";
++                if (WindowRelation(GetForegroundWindow(), handle) != "same-window" ||
++                    WindowRelation(WindowFromPoint(point), handle) != "same-window") return "foreground";
++                if (list.Properties.AutomationId.ValueOrDefault != "sp_search_result_list" ||
++                    list.ControlType != ControlType.List || list.Properties.IsOffscreen.ValueOrDefault)
++                    return "list";
++                var matches = list.FindAllChildren(cf => cf.ByControlType(ControlType.CheckBox))
++                    .Where(item => item.Name.Trim().Equals(name.Trim(), StringComparison.Ordinal)).Take(2).ToArray();
++                if (matches.Length != 1 || !matches[0].Equals(target)) return "match";
++                if (target.ControlType != ControlType.CheckBox || target.ClassName != "mmui::SearchContactCellView" ||
++                    !target.IsEnabled || target.Properties.IsOffscreen.ValueOrDefault ||
++                    !target.BoundingRectangle.Contains(point)) return "target";
++
++                bool IsAncestor(AutomationElement ancestor, AutomationElement node)
++                {
++                    for (var depth = 0; node != null && depth < 40; depth++, node = node.GetParent())
++                        if (ancestor.Equals(node)) return true;
++                    return false;
++                }
++                if (!IsAncestor(list, target) || !IsAncestor(picker, list)) return "ancestry";
++                var current = target;
++                var rooted = false;
++                for (var depth = 0; current != null && depth < 40; depth++, current = current.GetParent())
++                {
++                    if (current.Properties.IsOffscreen.ValueOrDefault || !current.BoundingRectangle.Contains(point))
++                        return "clipped";
++                    if (current.Equals(picker)) { rooted = true; break; }
++                }
++                if (!rooted) return "unrooted";
++                foreach (var element in picker.FindAllDescendants())
++                {
++                    if (element.Properties.IsOffscreen.ValueOrDefault || !element.BoundingRectangle.Contains(point) ||
++                        IsAncestor(element, target) || IsAncestor(target, element)) continue;
++                    var clipped = element.BoundingRectangle;
++                    var ancestor = element.GetParent();
++                    var overlapRooted = false;
++                    for (var depth = 0; ancestor != null && depth < 40; depth++, ancestor = ancestor.GetParent())
++                    {
++                        clipped = System.Drawing.Rectangle.Intersect(clipped, ancestor.BoundingRectangle);
++                        if (ancestor.Equals(picker)) { overlapRooted = true; break; }
++                    }
++                    if (!overlapRooted || clipped.Contains(point)) return "overlap";
++                }
++                return target.IsEnabled && !target.Properties.IsOffscreen.ValueOrDefault &&
++                    target.BoundingRectangle.Contains(point) &&
++                    WindowRelation(GetForegroundWindow(), handle) == "same-window" &&
++                    WindowRelation(WindowFromPoint(point), handle) == "same-window" ? "ok" : "recheck";
++            }
++            catch { return "exception"; }
++        }
++
++        private static Result SelectPickerContact(AutomationElement picker, AutomationElement list,
++            AutomationElement target, string name)
++        {
++            if (target.Patterns.Toggle.PatternOrDefault is not { } toggle)
++                return Result.Fail("联系人选择控件不可用。");
++            if (toggle.ToggleState.Value == ToggleState.On) return Result.Ok();
++            SupperMouseKey.CheckDesktopInput();
++            var point = target.BoundingRectangle.Center();
++            var verification = VerifyPickerContactPoint(picker, list, target, name, point);
++            if (verification != "ok")
++                return Result.Fail("联系人位置核验失败：" + verification);
++            SupperMouseKey.CheckDesktopInput();
++            if (VerifyPickerContactPoint(picker, list, target, name, point) != "ok")
++                return Result.Fail("联系人位置复核失败。");
++            SupperMouseKey.LeftClick(point);
++            var selected = Retry.WhileFalse(() => toggle.ToggleState.Value == ToggleState.On,
++                TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(150));
++            return selected.Success ? Result.Ok() : Result.Fail("未能确认联系人已选中。");
++        }
++
+         private Result _FindMemberAndClick(string[] memberName)
+         {
+             var editRetry = Retry.WhileNull(() => FindSessionPicker()?.FindFirstDescendant(cf =>
+@@ -560,19 +643,10 @@ namespace WeChatAuto.Components
+                             return Result.Fail("未找到匹配的应加入联系人。");
+                         if (exact.Length != 1)
+                             return Result.Fail("找到多个同名的应加入联系人。");
+-                        if (exact[0].Patterns.Toggle.PatternOrDefault is not { } toggle)
+-                            return Result.Fail("联系人选择控件不可用。");
+-                        if (toggle.ToggleState.Value != ToggleState.On)
+-                        {
+-                            SupperMouseKey.CheckDesktopInput();
+-                            // Qt exposes Toggle on this control even when Toggle() does nothing.
+-                            // Click the exact search result, then verify the reported selection.
+-                            exact[0].Click();
+-                            var selected = Retry.WhileFalse(() => toggle.ToggleState.Value == ToggleState.On,
+-                                TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(150));
+-                            if (!selected.Success)
+-                                return Result.Fail("未能确认联系人已选中。");
+-                        }
++                        // Qt's clickable-point and Toggle providers can be nonfunctional.
++                        // Verify a single exact result before using its geometry.
++                        var selected = SelectPickerContact(FindSessionPicker(), list, exact[0], who);
++                        if (!selected.Success) return selected;
+                     }
+                     else
+                     {
