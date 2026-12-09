@@ -1,0 +1,70 @@
+--- a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+@@ -436,22 +436,43 @@
+                 cf.ByControlType(ControlType.Button).And(cf.ByAutomationId("single_chat_member_add"))
+                     .And(cf.ByClassName("mmui::ChatMemberActionView"))) is { } button
+                 && button.IsEnabled && !button.Properties.IsOffscreen.ValueOrDefault ? button : null;
+-            void Activate(AutomationElement button)
++            void ClickVisibleButton(AutomationElement button, string stage)
++            {
++                SupperMouseKey.CheckDesktopInput();
++                var bounds = button.BoundingRectangle;
++                var mainBounds = _Client.MainWindow.BoundingRectangle;
++                var point = bounds.Center();
++                if (!button.IsEnabled || button.Properties.IsOffscreen.ValueOrDefault ||
++                    bounds.Width < 2 || bounds.Height < 2 || !mainBounds.Contains(point))
++                    throw new InvalidOperationException($"建群{stage}：按钮不可见或位置不在微信窗口内。");
++                // UIA's GetClickablePoint can fail on Qt controls even when their bounds
++                // are valid. Only click the center when hit testing identifies this control
++                // or a descendant, so a covering window cannot receive the click.
++                var hit = automation.FromPoint(point);
++                var matched = false;
++                for (var depth = 0; hit != null && depth < 20; depth++, hit = hit.GetParent())
++                {
++                    if (hit.Equals(button)) { matched = true; break; }
++                }
++                if (!matched)
++                    throw new InvalidOperationException($"建群{stage}：按钮被遮挡或无法确认点击位置。");
++                SupperMouseKey.LeftClick(point);
++            }
++            void Activate(AutomationElement button, string stage)
+             {
+                 SupperMouseKey.CheckDesktopInput();
+                 if (button.Patterns.Invoke.TryGetPattern(out var invoke)) invoke.Invoke();
+-                else button.Click();
++                else ClickVisibleButton(button, stage);
+             }
+             bool PickerVisible() => FindSessionPicker() is { } picker && !picker.Properties.IsOffscreen.ValueOrDefault;
+             Result OpenPicker(AutomationElement button)
+             {
+                 if (PickerVisible()) return Result.Fail("选择联系人窗口已经打开。");
+-                Activate(button);
++                Activate(button, "打开联系人选择");
+                 var shown = Retry.WhileFalse(PickerVisible, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
+                 if (!shown.Success && FindVisibleAdd() is { } current && !PickerVisible())
+                 {
+-                    SupperMouseKey.CheckDesktopInput();
+-                    current.Click();
++                    ClickVisibleButton(current, "重试打开联系人选择");
+                     shown = Retry.WhileFalse(PickerVisible, TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(200));
+                 }
+                 return shown.Success ? Result.Ok() : Result.Fail("未打开联系人选择窗口。");
+@@ -470,7 +491,7 @@
+             if (padButtonRetry.Success)
+             {
+                 var padButton = padButtonRetry.Result;
+-                Activate(padButton);  //打开侧边栏
++                Activate(padButton, "打开聊天信息");  //打开侧边栏
+                 RandomWait.Wait(600, 1500);
+                 var add = Retry.WhileNull(FindVisibleAdd, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(200));
+                 if (!add.Success)
+@@ -483,8 +504,7 @@
+                         padButton = FindChatInfoButton();
+                         if (padButton != null && padButton.IsEnabled && !padButton.Properties.IsOffscreen.ValueOrDefault)
+                         {
+-                            SupperMouseKey.CheckDesktopInput();
+-                            padButton.Click();
++                            ClickVisibleButton(padButton, "重试打开聊天信息");
+                             add = Retry.WhileNull(FindVisibleAdd, TimeSpan.FromSeconds(3), TimeSpan.FromMilliseconds(200));
+                         }
+                     }
