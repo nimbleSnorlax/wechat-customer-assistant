@@ -1,0 +1,27 @@
+diff --git a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+index d831a58..557b651 100644
+--- a/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
++++ b/WeChatAuto4_X/WeChatAuto/Components/OwnerGroup.cs
+@@ -94,6 +94,10 @@ namespace WeChatAuto.Components
+             return Convert.ToHexString(bytes).Substring(0, 12).ToLowerInvariant();
+         }
+ 
++        private static bool IsFullWindowRenderer(ControlType type, string className, bool directChild, bool coversWindow) =>
++            type == ControlType.Pane && directChild && coversWindow &&
++            (className == "MMUIRenderSubWindowHW" || className == "MMUIRenderSubWindow");
++
+         private static string OverlapDescription(AutomationElement element, AutomationElement window)
+         {
+             var parent = element.GetParent();
+@@ -169,8 +173,9 @@ namespace WeChatAuto.Components
+                         IsAncestor(element, button) || IsAncestor(button, element)) continue;
+                     if (background != null && IsAncestor(background, element)) continue;
+                     // WeChat exposes its full-window renderer beside the actual accessible tree.
+-                    if (element.ControlType == ControlType.Pane && element.ClassName == "MMUIRenderSubWindowHW" &&
+-                        element.GetParent()?.Equals(window) == true) continue;
++                    if (IsFullWindowRenderer(element.ControlType, element.ClassName,
++                        element.GetParent()?.Equals(window) == true,
++                        element.BoundingRectangle.Contains(window.BoundingRectangle))) continue;
+                     var clipped = element.BoundingRectangle;
+                     var ancestor = element.GetParent();
+                     var reachedRoot = false;

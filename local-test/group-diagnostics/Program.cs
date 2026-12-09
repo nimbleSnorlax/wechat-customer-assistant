@@ -300,6 +300,21 @@ if (fingerprintValue.Length != 12 || fingerprintValue.Any(c => !Uri.IsHexDigit(c
     throw new InvalidOperationException("Class fingerprints must be stable, distinct, and omit source text.");
 Console.WriteLine("Group overlap class fingerprints passed.");
 
+var renderer = typeof(OwnerGroup).GetMethod("IsFullWindowRenderer", BindingFlags.Static | BindingFlags.NonPublic)!;
+var rendererCases = new (ControlType Type, string Class, bool Direct, bool Full, bool Expected)[]
+{
+    (ControlType.Pane, "MMUIRenderSubWindowHW", true, true, true),
+    (ControlType.Pane, "MMUIRenderSubWindow", true, true, true),
+    (ControlType.Pane, "MMUIRenderSubWindow", true, false, false),
+    (ControlType.Pane, "MMUIRenderSubWindow", false, true, false),
+    (ControlType.Button, "MMUIRenderSubWindow", true, true, false),
+    (ControlType.Pane, "unknown", true, true, false)
+};
+foreach (var (type, className, direct, full, expected) in rendererCases)
+    if (!Equals(renderer.Invoke(null, [type, className, direct, full]), expected))
+        throw new InvalidOperationException("Renderer verification must reject unknown or incomplete layers.");
+Console.WriteLine($"Group renderer verification: {rendererCases.Length} cases passed.");
+
 var inviteFailure = worker.GetMethod("GroupInvitationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
 var invitationCases = new (string? Error, string Expected)[]
 {
