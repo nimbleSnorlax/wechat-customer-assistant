@@ -93,6 +93,19 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual(self.next()["customerId"], self.people[1])
         self.classify.assert_called_once()
 
+    def test_reply_only_dispatch_clears_stale_group_analysis(self):
+        self.configure(group=True)
+        self.scan()
+        self.receive(self.people[0], "A normal greeting")
+        self.scan()
+        item = self.inbox["pending"][self.people[0]]
+        self.assertIsNotNone(item["groupCustomerId"])
+        item["groupEligible"] = False
+        server.report_automation_status({"kind": "group", "state": "analyzing"})
+        result = self.next()
+        self.assertIsNone(result["groupCustomerId"])
+        self.assertEqual(server.read_automation_status()["group"], "background")
+
     def test_app_diagnostics_accept_only_fixed_events(self):
         with TemporaryDirectory() as directory, patch.object(server, "DATA", Path(directory)):
             data = Path(directory)

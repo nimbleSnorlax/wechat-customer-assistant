@@ -451,6 +451,16 @@ def report_automation_status(value):
     return {"kinds": kinds, "state": state} if "kinds" in value else {"kind": kinds[0], "state": state}
 
 
+def finish_group_idle_status():
+    # A reply-only dispatch proves no group action is running for this item.
+    # Keep real failures and disconnected states visible to the user.
+    with AUTOMATION_LOCK:
+        state, _ = AUTOMATION_STATUS.get("group", ("stopped", 0))
+        if state in ("starting", "running", "background", "reply_pending", "wechat_checking",
+                     "contact_retrying", "analyzing"):
+            AUTOMATION_STATUS["group"] = ("background", time.monotonic())
+
+
 def operation_records(kind, before):
     if kind == "moments":
         return moments_run_records(before)
@@ -3718,6 +3728,8 @@ def background_action(inbox, settings):
                 if not exists:
                     item["dispatched"] = True
                     inbox["activeChat"] = chat
+                    if group_id and item.get("groupEligible") is False:
+                        finish_group_idle_status()
                     app_diagnostic("dispatch-reply")
                     return item | {"groupCustomerId": None}
             forget_background_message(history_profile(), chat, item["eventId"])
