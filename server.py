@@ -413,6 +413,13 @@ def read_automation_status():
         result = {"paused": False}
         for kind in ("reply", "group"):
             state, heartbeat = AUTOMATION_STATUS.get(kind, ("stopped", now))
+            # Both features share one worker. An idle feature remains connected while
+            # the other feature reports real progress; preserve errors and stale workers.
+            other = "group" if kind == "reply" else "reply"
+            other_state, other_heartbeat = AUTOMATION_STATUS.get(other, ("stopped", 0))
+            if (state == "background" and other_state in ("replying", "grouping")
+                    and now - other_heartbeat <= AUTOMATION_BUSY_HEARTBEAT_SECONDS):
+                heartbeat = now
             if reserved.get(kind, {}).get("enabled"):
                 state = "desktop_busy"
             elif state in ("analyzing", "replying", "grouping"):

@@ -47,6 +47,18 @@ class WeChatConnectionTests(unittest.TestCase):
             "paused": False, "reply": "wechat_checking", "group": "wechat_checking",
         })
 
+    def test_idle_feature_shares_only_live_worker_progress(self):
+        server.AUTOMATION_STATUS.update(reply=("replying", 190), group=("background", 100))
+        with patch.object(server.time, "monotonic", return_value=200):
+            self.assertEqual(server.read_automation_status()["group"], "background")
+            server.AUTOMATION_STATUS["group"] = ("error", 100)
+            self.assertEqual(server.read_automation_status()["group"], "error")
+            server.AUTOMATION_STATUS["group"] = ("background", 100)
+        with patch.object(server.time, "monotonic", return_value=321):
+            self.assertEqual(server.read_automation_status(), {
+                "paused": False, "reply": "offline", "group": "offline",
+            })
+
     def test_same_hidden_window_preserves_connection_over_multiple_checks(self):
         hidden = {"windows": 0, "clientProcessIds": [41],
                   "inactiveMainWindows": [{"processId": 41, "windowHandle": 82}]}

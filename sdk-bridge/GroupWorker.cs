@@ -566,6 +566,7 @@ internal static class GroupWorker
         if (config.BackgroundReceive)
         {
             var contact = await VerifyContact(client, target);
+            await Post(api, "state", new { kind = "reply", state = "replying" });
             if (!AllowsReplyTags(config, contact))
             {
                 if (incoming.ResumeReply && WeChatWindows.IsForeground())
@@ -580,6 +581,7 @@ internal static class GroupWorker
                     await DeferBackgroundMessage(api, config, incoming, "reply", "contact_retrying");
                 return incoming.ResumeReply;
             }
+            await Post(api, "state", new { kind = "reply", state = "replying" });
         }
         TraceWorker("Worker stage: reply-plan-started.");
         var planTask = RequestReplyPlan(api, config, incoming, stopping);
@@ -598,6 +600,8 @@ internal static class GroupWorker
         }
         var responsePlan = await planTask;
         TraceWorker($"Verified incoming message reply-plan={(responsePlan.Retry ? "retry" : responsePlan.Plan is null ? "empty" : "ready")}.");
+        if (config.BackgroundReceive)
+            await Post(api, "state", new { kind = "reply", state = "replying" });
         if (responsePlan.Retry) return false;
         var plan = responsePlan.Plan;
         if (plan is null) return true;
@@ -630,12 +634,16 @@ internal static class GroupWorker
                 return true;
             }
             var selected = await VerifyContact(client, target);
+            if (config.BackgroundReceive)
+                await Post(api, "state", new { kind = "reply", state = "replying" });
             if (!AllowsReplyTags(config, selected))
             {
                 await Acknowledge("cancelled");
                 return true;
             }
             var matchesIncoming = await IsReplyAnchor(api, client, target, incoming, stopping);
+            if (config.BackgroundReceive)
+                await Post(api, "state", new { kind = "reply", state = "replying" });
             if (!matchesIncoming)
             {
                 TraceWorker($"Reply skipped (same incoming={matchesIncoming}, stopping={stopping.IsCancellationRequested}).");
