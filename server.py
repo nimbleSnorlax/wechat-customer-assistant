@@ -84,6 +84,7 @@ APP_DIAGNOSTIC_LOCK = threading.Lock()
 APP_DIAGNOSTIC_EVENTS = frozenset({"scan-started", "queued-reply", "queued-group", "queued-both",
     "dispatch-reply", "dispatch-group", "group-eligible", "group-ineligible", "group-error",
     "group-decision-started", "group-existing-confirmed", "group-existing-unconfirmed", "group-existing-recorded",
+    "group-unconfirmed-reply-allowed",
     "group-record-id-started", "group-record-id-present", "group-record-id-not-found", "group-record-id-unavailable",
     "group-record-members-complete", "group-record-customer-missing", "group-record-adviser-missing",
     "group-record-owner-missing", "group-record-members-unavailable",
@@ -2166,7 +2167,8 @@ def qualify_failed_group_invitation(answer):
     return notice + answer
 
 
-def model_reply(config, message, refs, preview, *, conversation=(), group_confirmed=False, group_invite_failed=False):
+def model_reply(config, message, refs, preview, *, conversation=(), group_confirmed=False, group_invite_failed=False,
+                group_unconfirmed=False):
     instruction = config["instruction"].strip()
     output = "先写一行“来意：”，再写“回复：”和可发送的正文。" if preview else "只输出可直接发给客户的回复正文。"
     tone_prompt = ""
@@ -2207,6 +2209,8 @@ def model_reply(config, message, refs, preview, *, conversation=(), group_confir
         + ("\n本次客户要求建群或拉入群聊，但本次邀请没有确认完成。自然地说明这次暂未拉群成功，"
            "可先在当前聊天继续沟通；不要声称已经建好群、已经邀请或保证何时完成。"
            if group_invite_failed and not group_confirmed else "")
+        + ("\n之前的建群结果尚未核实，不要声称已建群、已邀请或保证何时完成；先回答客户当前的问题。"
+           if group_unconfirmed and not group_confirmed else "")
         + "\n" + tone_prompt
         + (f"\n工作台用户保存的补充要求\n{instruction}" if instruction else "")
         + "\n输出格式\n只给本次最终答复。直接说结论或说明目前哪一点还不确定。"
@@ -3940,7 +3944,13 @@ def background_action(inbox, settings):
                             item.pop("groupLookupRunning", None)
                             BACKGROUND_GROUP_VERIFY_LOCK.release()
                     report_automation_status({"kind": "group", "state": "error"})
-                    return None
+                    if not item.get("replyCustomerId"):
+                        return None
+                    # Keep the existing reservation intact so this cannot create a
+                    # duplicate group, but do not hold an unrelated private reply
+                    # indefinitely while the earlier group result is unresolved.
+                    item["groupEligible"] = False
+                    app_diagnostic("group-unconfirmed-reply-allowed", event_id=item.get("eventId"))
                 if existing["state"] == "completed":
                     with closing(database()) as connection:
                         saved = connection.execute(
@@ -3993,7 +4003,7 @@ def background_action(inbox, settings):
                 if not exists:
                     item["dispatched"] = True
                     inbox["activeChat"] = chat
-                    if group_id and item.get("groupEligible") is False:
+                    if group_id and item.get("groupEligible") is False and not item.get("groupUnconfirmedReported"):
                         finish_group_idle_status()
                     app_diagnostic("dispatch-reply", event_id=item.get("eventId"))
                     return item | {"groupCustomerId": None}
@@ -4889,6 +4899,8 @@ def build_reply_plan(value):
                     kwargs["group_confirmed"] = True
                 elif item.get("groupInviteFailed"):
                     kwargs["group_invite_failed"] = True
+                elif item.get("groupUnconfirmedReported"):
+                    kwargs["group_unconfirmed"] = True
                 answer, _, image = model_reply(reply, message, refs, preview=False, **kwargs)
                 answer = text_field(answer, 1600, "自动回复正文", True)
                 if item.get("groupInviteFailed") and not group_confirmed:

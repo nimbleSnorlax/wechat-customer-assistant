@@ -978,8 +978,8 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertIsNotNone(plan)
         self.assertTrue(server.begin_reply_delivery({"id": plan["id"], "revision": self.revision})["allowed"])
 
-    def test_new_group_request_waits_for_unconfirmed_group_to_be_resolved(self):
-        self.configure(group=True)
+    def test_unconfirmed_group_allows_reply_without_creating_duplicate(self):
+        self.configure(reply="model", group=True)
         self.scan()
         customer = self.people[0]
         with closing(server.database()) as db, db:
@@ -989,15 +989,23 @@ class BackgroundQueueTests(unittest.TestCase):
         with (patch.object(server, "active_reader_config", return_value=Path("fixture.json")),
               patch.object(server, "run_local", return_value=SimpleNamespace(returncode=0, stdout='{"status":"candidate"}'))):
             deadline = time.monotonic() + 3
-            while self.inbox["pending"][customer].get("groupLookupStatus") != "candidate" and time.monotonic() < deadline:
-                self.assertIsNone(self.next())
+            dispatched = None
+            while dispatched is None and time.monotonic() < deadline:
+                dispatched = self.next()
                 Event().wait(0.01)
-            self.assertTrue(self.inbox["pending"][customer]["groupEligible"])
+            self.assertIsNotNone(dispatched)
+            self.assertIsNone(dispatched["groupCustomerId"])
+            self.assertEqual(dispatched["replyCustomerId"], customer)
+            self.assertFalse(self.inbox["pending"][customer]["groupEligible"])
             self.assertTrue(self.inbox["pending"][customer]["groupUnconfirmedReported"])
+            with server.BACKGROUND_GROUP_VERIFY_LOCK:
+                pass
             self.assertEqual(self.inbox["pending"][customer]["groupLookupStatus"], "candidate")
-        with closing(server.database()) as db, db:
-            db.execute("DELETE FROM group_jobs WHERE id='fixture-group'")
-        self.assertEqual(self.next()["groupCustomerId"], customer)
+        with closing(server.database()) as db:
+            self.assertEqual(db.execute("SELECT state FROM group_jobs WHERE id='fixture-group'").fetchone()[0], "uncertain")
+        self.assertIsNotNone(self.reply_plan(dispatched)["plan"])
+        self.assertTrue(self.model_reply.call_args.kwargs["group_unconfirmed"])
+        self.assertFalse(self.model_reply.call_args.kwargs.get("group_confirmed", False))
 
     def test_partial_history_merge_keeps_old_cards_and_manual_edits(self):
         self.configure(reply="model")
