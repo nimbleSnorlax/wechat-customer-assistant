@@ -95,6 +95,18 @@ var safeExceptionType = worker.GetMethod("SafeExceptionType", BindingFlags.Stati
 if (!Equals(safeExceptionType.Invoke(null, [new NullReferenceException("private content")]), "NullReferenceException"))
     throw new InvalidOperationException("Exception type diagnostic mismatch.");
 Console.WriteLine("Group exception type diagnostic passed.");
+var failureSite = worker.GetMethod("GroupFailureSiteFromMethods", BindingFlags.Static | BindingFlags.NonPublic)!;
+var siteCases = new (string[] Methods, string Expected)[]
+{
+    (["<__ClickAddGroupButton>g__ClickVisibleButton|12_1", "CreateOwnerChatGroupCore"], "visible-button"),
+    (["<__ClickAddGroupButton>g__Activate|12_2", "CreateOwnerChatGroupCore"], "activate-button"),
+    (["_FindMemberAndClick", "CreateOwnerChatGroupCore"], "select-adviser"),
+    (["private message"], "other")
+};
+foreach (var (methods, expected) in siteCases)
+    if (!Equals(failureSite.Invoke(null, [methods]), expected))
+        throw new InvalidOperationException($"Group failure site mismatch: {expected}");
+Console.WriteLine($"Group failure sites: {siteCases.Length} cases passed.");
 
 var inviteFailure = worker.GetMethod("GroupInvitationFailure", BindingFlags.Static | BindingFlags.NonPublic)!;
 var invitationCases = new (string? Error, string Expected)[]

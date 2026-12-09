@@ -1252,6 +1252,8 @@ internal static class GroupWorker
             trace?.Invoke("failure-type-" + SafeExceptionType(error));
             if (error.GetBaseException() != error)
                 trace?.Invoke("failure-base-type-" + SafeExceptionType(error.GetBaseException()));
+            trace?.Invoke("failure-hr-" + unchecked((uint)error.HResult).ToString("X8"));
+            trace?.Invoke("failure-site-" + GroupFailureSite(error));
             await report(new(GroupFailureState(actionGranted, actionStarted, created, welcomeSent)));
             throw;
         }
@@ -1283,6 +1285,26 @@ internal static class GroupWorker
         var name = error.GetType().Name;
         return name.Length is > 0 and <= 80 && name.All(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '_')
             ? name : "unknown";
+    }
+
+    internal static string GroupFailureSite(Exception error)
+    {
+        var methods = new System.Diagnostics.StackTrace(error).GetFrames()
+            .Select(frame => frame.GetMethod())
+            .Where(method => method?.DeclaringType?.Namespace?.StartsWith("WeChatAuto.") == true)
+            .Select(method => method!.Name).ToArray();
+        return GroupFailureSiteFromMethods(methods);
+    }
+
+    internal static string GroupFailureSiteFromMethods(IEnumerable<string> methods)
+    {
+        var names = methods.ToArray();
+        var sites = new (string Method, string Code)[] {
+            ("ClickVisibleButton", "visible-button"), ("Activate", "activate-button"),
+            ("__ClickAddGroupButton", "open-group-controls"), ("_FindMemberAndClick", "select-adviser"),
+            ("_ClickFinishButton", "confirm-group"), ("_ValidTitle", "validate-chat"),
+            ("CreateOwnerChatGroupCore", "create-group-core") };
+        return sites.FirstOrDefault(site => names.Any(name => name.Contains(site.Method, StringComparison.Ordinal))).Code ?? "other";
     }
 
     internal static string GroupCreationFailure(string? error) => error switch
