@@ -99,7 +99,10 @@ if (args.Length == 2 && args[0] is "--chat-button-probe" or "--chat-button-probe
     MsaaProbe.Inspect(new Point(buttonBounds.Left + buttonBounds.Width / 2,
         buttonBounds.Top + buttonBounds.Height / 2), buttonBounds, member ? "添加" : "聊天信息");
     var verifyPoint = typeof(OwnerGroup).GetMethod("VerifyChatInfoPoint", BindingFlags.Static | BindingFlags.NonPublic)!;
+    var verifyReason = typeof(OwnerGroup).GetMethod("VerifyGroupButtonPoint", BindingFlags.Static | BindingFlags.NonPublic)!;
     var buttonCenter = new Point(buttonBounds.Left + buttonBounds.Width / 2, buttonBounds.Top + buttonBounds.Height / 2);
+    Console.WriteLine($"verificationReason={verifyReason.Invoke(null, [window, button, buttonCenter, member])}");
+    Console.WriteLine($"outsideReason={verifyReason.Invoke(null, [window, button, new Point(buttonBounds.Right + 20, buttonCenter.Y), member])}");
     if (!member)
     {
         Console.WriteLine($"verifiedChatInfoPoint={verifyPoint.Invoke(null, [window, button, buttonCenter])}");
