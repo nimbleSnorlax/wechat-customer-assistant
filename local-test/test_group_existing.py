@@ -91,6 +91,20 @@ class ExistingGroupTests(unittest.TestCase):
             self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt, name, state, [])["status"],
                              "unavailable")
 
+    def test_missing_identity_and_group_cache_fail_with_specific_safe_reasons(self):
+        receipt = "abcdef" + "0" * 26
+        self.assertEqual(self.identity(self.db, "owner", "missing", "adviser", receipt,
+                                       "Project", "completed", [])["reason"], "customer-identity")
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt,
+                                       "Project", "completed", [])["reason"], "name-not-cached")
+        self.add_group(10, [1, 2, 4])
+        self.db.execute("UPDATE contact SET nick_name='Project' WHERE id=10")
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt,
+                                       "Project", "completed", [])["reason"], "members-not-matched")
+        # A similar or unrelated group remains ineligible; the reason never includes identifiers.
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt,
+                                       "Project", "completed", [])["status"], "unavailable")
+
     def test_identical_named_groups_with_same_members_are_ambiguous(self):
         self.add_group(10, [1, 2, 3])
         self.add_group(11, [1, 2, 3])
@@ -106,6 +120,22 @@ class ExistingGroupTests(unittest.TestCase):
         result = self.identity(self.db, "owner", "customer", "adviser", "abcdef" + "0" * 26,
                                "Project", "completed", ["10@chatroom"])
         self.assertEqual(result, {"status": "candidate", "groupId": "11@chatroom"})
+
+    def test_group_renamed_before_receipt_is_recorded_can_still_be_identified(self):
+        self.add_group(10, [1, 2, 3])
+        self.db.execute("UPDATE contact SET nick_name='Requested name' WHERE id=10")
+        receipt = "abcdef" + "0" * 26
+        result = self.identity(self.db, "owner", "customer", "adviser", receipt,
+                               "Original name", "completed", [], "Requested name")
+        self.assertEqual(result, {"status": "candidate", "groupId": "10@chatroom"})
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt,
+                                       "Original name", "completed", ["10@chatroom"],
+                                       "Requested name")["status"], "preexisting")
+        self.add_group(11, [1, 2, 3])
+        self.db.execute("UPDATE contact SET nick_name='Original name' WHERE id=11")
+        self.assertEqual(self.identity(self.db, "owner", "customer", "adviser", receipt,
+                                       "Original name", "completed", [],
+                                       "Requested name")["status"], "ambiguous")
 
     def test_saved_group_id_is_checked_directly_not_by_members_or_name(self):
         self.add_group(10, [1, 2, 3])

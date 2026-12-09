@@ -757,39 +757,48 @@ def read_matching_private_groups(config_path, selection):
         return matching_private_groups(connection, source["profile"], selection["customer"], selection["adviser"])
 
 
-def recorded_group_identity(connection, owner, customer, adviser, receipt, group_name, state, baseline):
+def recorded_group_identity(connection, owner, customer, adviser, receipt, group_name, state, baseline,
+                            requested_name=None):
     """Find a possible new group for a completed creation; cached data is not proof."""
     if (state != "completed" or not isinstance(baseline, list)
             or any(not isinstance(item, str) or not item.endswith("@chatroom") for item in baseline)
             or not isinstance(receipt, str) or not re.fullmatch(r"[a-f0-9]{32}", receipt)
-            or not isinstance(group_name, str) or not group_name.strip()):
-        return {"status": "unavailable"}
+            or not isinstance(group_name, str) or not group_name.strip()
+            or (requested_name is not None and (not isinstance(requested_name, str) or not requested_name.strip()))):
+        return {"status": "unavailable", "reason": "invalid-record"}
     identities = []
-    for identifier in (owner, customer, adviser):
+    for role, identifier in zip(("owner", "customer", "adviser"), (owner, customer, adviser)):
         if not isinstance(identifier, str) or not identifier:
-            return {"status": "unavailable"}
+            return {"status": "unavailable", "reason": role + "-identity"}
         native = re.fullmatch(r"uia:([A-Za-z0-9_-]{1,60}):([A-Za-z0-9_-]{1,60})", identifier)
         key = native[2] if native else identifier
         rows = connection.execute("SELECT DISTINCT id FROM contact WHERE username=? COLLATE NOCASE "
                                   "OR alias=? COLLATE NOCASE", (key, key)).fetchall()
         if len(rows) != 1:
-            return {"status": "unavailable"}
+            return {"status": "unavailable", "reason": role + "-identity"}
         identities.append(rows[0][0])
     if len(set(identities)) != 3:
-        return {"status": "unavailable"}
+        return {"status": "unavailable", "reason": "duplicate-identities"}
     candidates = connection.execute(
         "SELECT g.username FROM contact g JOIN chat_room r ON r.username=g.username "
         "JOIN chatroom_member m ON m.room_id=g.id "
-        "WHERE g.delete_flag=0 AND g.username LIKE '%@chatroom' AND (g.remark=? OR g.nick_name=?) "
+        "WHERE g.delete_flag=0 AND g.username LIKE '%@chatroom' "
+        "AND (g.remark IN (?,?) OR g.nick_name IN (?,?)) "
         "GROUP BY g.id HAVING COUNT(DISTINCT CASE WHEN m.member_id IN (?,?,?) THEN m.member_id END)=3 LIMIT 20001",
-        (group_name, group_name, *identities)).fetchall()
+        (group_name, requested_name or group_name, group_name, requested_name or group_name, *identities)).fetchall()
     if len(candidates) > 20000:
-        return {"status": "unavailable"}
+        return {"status": "unavailable", "reason": "too-many-groups"}
     fresh = [row[0] for row in candidates if row[0] not in baseline]
     if len(fresh) > 1:
         return {"status": "ambiguous"}
     if not fresh:
-        return {"status": "preexisting" if candidates else "unavailable"}
+        if candidates:
+            return {"status": "preexisting"}
+        named = connection.execute(
+            "SELECT 1 FROM contact WHERE delete_flag=0 AND username LIKE '%@chatroom' "
+            "AND (remark IN (?,?) OR nick_name IN (?,?)) LIMIT 1",
+            (group_name, requested_name or group_name, group_name, requested_name or group_name)).fetchone()
+        return {"status": "unavailable", "reason": "members-not-matched" if named else "name-not-cached"}
     # A cache can be delayed; this is evidence for local verification, not definitive proof.
     return {"status": "candidate", "groupId": fresh[0]}
 
@@ -853,7 +862,8 @@ def read_group_identity_data(config_path, selection):
             raise ContactDirectoryError("本机只读资料与当前微信账号不一致。")
         if selection["mode"] == "group-identity":
             return recorded_group_identity(connection, source["profile"], selection["customer"], selection["adviser"],
-                                           selection["receipt"], selection["groupName"], "completed", selection["baseline"])
+                                           selection["receipt"], selection["groupName"], "completed", selection["baseline"],
+                                           selection.get("requestedName"))
         if selection["mode"] == "group-id-check":
             return recorded_group_exists(connection, selection.get("groupId"), selection.get("owner"),
                                          selection.get("customer"), selection.get("adviser"),

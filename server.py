@@ -98,6 +98,10 @@ APP_DIAGNOSTIC_EVENTS = frozenset({"scan-started", "queued-reply", "queued-group
     "group-lookup-ambiguous", "group-lookup-unavailable",
     "group-snapshot-ready", "group-snapshot-unavailable", "group-id-started", "group-id-candidate",
     "group-id-unavailable", "group-id-ambiguous", "group-id-preexisting",
+    "group-id-detail-invalid-record", "group-id-detail-owner-identity", "group-id-detail-customer-identity",
+    "group-id-detail-adviser-identity", "group-id-detail-duplicate-identities", "group-id-detail-too-many-groups",
+    "group-id-detail-name-not-cached", "group-id-detail-members-not-matched", "group-id-detail-reader-failed",
+    "group-id-detail-reader-timeout", "group-id-detail-reader-invalid-result", "group-id-detail-reader-os-error",
     "reader-error", "source-verified", "source-changed", "source-unavailable", "queue-changed",
     "no-pending", "defer-reply", "defer-group", "defer-account", "queue-acknowledged",
     "source-event-mismatch", "source-text-mismatch", "source-images-mismatch",
@@ -4445,15 +4449,21 @@ def read_group_identity(selection):
     try:
         with CLI_LOCK:
             result = run_local(command, 15, json.dumps(selection, ensure_ascii=False))
-        value = json.loads(result.stdout) if result.returncode == 0 else None
+        if result.returncode != 0:
+            return {"status": "unavailable", "reason": "reader-failed"}
+        value = json.loads(result.stdout)
         if isinstance(value, dict):
             return value
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    return {"status": "unavailable"}
+    except subprocess.TimeoutExpired:
+        return {"status": "unavailable", "reason": "reader-timeout"}
+    except OSError:
+        return {"status": "unavailable", "reason": "reader-os-error"}
+    except ValueError:
+        return {"status": "unavailable", "reason": "reader-invalid-result"}
+    return {"status": "unavailable", "reason": "reader-invalid-result"}
 
 
-def capture_group_id(attempt_id, receipt, owner, customer, adviser, name, baseline, event_id):
+def capture_group_id(attempt_id, receipt, owner, customer, adviser, name, baseline, event_id, requested_name=None):
     app_diagnostic("group-id-started", event_id=event_id)
     result = {"status": "unavailable"}
     for attempt in range(3):
@@ -4463,7 +4473,7 @@ def capture_group_id(attempt_id, receipt, owner, customer, adviser, name, baseli
             return
         result = read_group_identity({"mode": "group-identity", "owner": owner, "customer": customer,
                                       "adviser": adviser, "receipt": receipt, "groupName": name,
-                                      "baseline": baseline})
+                                      "baseline": baseline, "requestedName": requested_name})
         if result.get("status") in {"candidate", "ambiguous", "preexisting"}:
             break
     status = result.get("status")
@@ -4484,6 +4494,10 @@ def capture_group_id(attempt_id, receipt, owner, customer, adviser, name, baseli
             if not updated.rowcount:
                 return  # A later transition or a stronger candidate won the race.
     app_diagnostic("group-id-" + status, event_id=event_id)
+    if status == "unavailable":
+        reason = result.get("reason")
+        if isinstance(reason, str):
+            app_diagnostic("group-id-detail-" + reason, event_id=event_id)
 
 
 def backfill_failed_group_ids(account):
@@ -4494,7 +4508,7 @@ def backfill_failed_group_ids(account):
             return
         with closing(database()) as connection:
             rows = connection.execute(
-                "SELECT a.id,a.receipt_id,a.customer_id,a.adviser_id,a.actual_group_name,a.baseline,a.event_id "
+                "SELECT a.id,a.receipt_id,a.customer_id,a.adviser_id,a.actual_group_name,a.baseline,a.event_id,j.group_name "
                 "FROM group_attempts a JOIN group_jobs j ON j.id=a.receipt_id "
                 "WHERE a.state='renameFailed' AND j.state='renameFailed' "
                 "AND a.id=(SELECT MAX(latest.id) FROM group_attempts latest WHERE latest.receipt_id=a.receipt_id) "
@@ -4512,7 +4526,7 @@ def backfill_failed_group_ids(account):
                     any(not isinstance(item, str) or not item.endswith("@chatroom") for item in baseline)):
                 continue
             capture_group_id(row["id"], row["receipt_id"], owner, row["customer_id"], row["adviser_id"],
-                             row["actual_group_name"], baseline, row["event_id"])
+                             row["actual_group_name"], baseline, row["event_id"], row["group_name"])
     finally:
         REQUEST_ACCOUNT.reset(token)
 
@@ -4889,7 +4903,7 @@ def finish_group_plan(value):
                         baseline = None
                     if isinstance(baseline, list):
                         capture = (attempt["id"], receipt, history_profile(), attempt["customer_id"],
-                                   attempt["adviser_id"], actual_name, baseline, attempt["event_id"])
+                                   attempt["adviser_id"], actual_name, baseline, attempt["event_id"], row["group_name"])
                 else:
                     app_diagnostic("group-id-unavailable", event_id=attempt["event_id"] if attempt else None)
     if capture:

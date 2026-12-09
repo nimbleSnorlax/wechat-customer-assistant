@@ -572,6 +572,9 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual([tuple(row) for row in rows], [("verified", "candidate", "new@chatroom"),
                                                         ("uncertain", None, None), ("missing-baseline", None, None)])
         server.read_group_identity.assert_called_once()
+        selection = server.read_group_identity.call_args.args[0]
+        self.assertEqual(selection["groupName"], "Customer、Adviser")
+        self.assertEqual(selection["requestedName"], "Project")
 
     def test_rename_recovery_requires_configured_customer_and_unique_verified_recorded_group(self):
         self.configure(group=True)
