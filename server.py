@@ -4010,22 +4010,24 @@ def verify_background_anchor(value):
                       if item["eventId"] == event and customer in
                       (item.get("customerId"), item.get("replyCustomerId"), item.get("groupCustomerId"))), None)
     if not match or not revision or revision[1] != history_profile():
-        return {"matches": False}
+        return {"matches": False, "reason": "no-pending"}
     chat, item = match
     row = read_background_texts(revision[1], [chat]).get(chat)
     if not isinstance(row, dict) or type(row.get("timestamp")) is not int or not isinstance(row.get("text"), str):
-        return {"matches": False}
+        return {"matches": False, "reason": "source-unavailable"}
     text_hash = hashlib.sha256(row["text"].encode()).hexdigest()
     latest_event = hashlib.sha256(f"background\n{chat}\n{row['timestamp']}\n{text_hash}".encode()).hexdigest()
     matches = (latest_event == event and text_hash == item.get("lastTextHash")
                and row.get("trailingImages", 0) == item.get("trailingImages", 0))
     with BACKGROUND_LOCK:
         current = inbox["pending"].get(chat)
-        return {"matches": bool(matches and inbox is BACKGROUND_INBOX and inbox.get("revision") == revision
-                                and not AUTOMATION_PAUSED.is_set() and not WORKBENCH_EXIT.is_set()
-                                and current and current.get("eventId") == event
-                                and current.get("lastTextHash") == item.get("lastTextHash")
-                                and current.get("trailingImages", 0) == item.get("trailingImages", 0))}
+        active = bool(inbox is BACKGROUND_INBOX and inbox.get("revision") == revision
+                      and not AUTOMATION_PAUSED.is_set() and not WORKBENCH_EXIT.is_set()
+                      and current and current.get("eventId") == event
+                      and current.get("lastTextHash") == item.get("lastTextHash")
+                      and current.get("trailingImages", 0) == item.get("trailingImages", 0))
+        return {"matches": matches and active,
+                "reason": "verified" if matches and active else "source-changed" if not matches else "queue-changed"}
 
 
 def update_background_message(value, request_focus=False, defer=False):

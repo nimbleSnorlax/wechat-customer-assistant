@@ -120,16 +120,16 @@ class BackgroundQueueTests(unittest.TestCase):
         self.receive(chat, "Incoming message")
         self.scan()
         item = self.next()
-        self.assertTrue(server.verify_background_anchor(item)["matches"])
+        self.assertEqual(server.verify_background_anchor(item), {"matches": True, "reason": "verified"})
         original = self.messages[chat].copy()
         self.messages[chat]["text"] = ""  # The source reports a self-sent or unknown latest message.
-        self.assertFalse(server.verify_background_anchor(item)["matches"])
+        self.assertEqual(server.verify_background_anchor(item), {"matches": False, "reason": "source-changed"})
         self.messages[chat] = original
         def changed_during_read(*_):
             self.inbox["pending"][chat]["trailingImages"] = 1
             return {chat: original}
         with patch.object(server, "read_background_texts", side_effect=changed_during_read):
-            self.assertFalse(server.verify_background_anchor(item)["matches"])
+            self.assertEqual(server.verify_background_anchor(item), {"matches": False, "reason": "queue-changed"})
         self.inbox["pending"][chat]["trailingImages"] = 0
         self.receive(chat, "Newer message", seconds=2)
         self.assertFalse(server.verify_background_anchor(item)["matches"])

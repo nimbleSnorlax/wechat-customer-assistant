@@ -36,7 +36,7 @@ internal static class GroupWorker
         string? GroupCustomerId = null, string? ReplyCustomerId = null,
         string? HoldText = null, bool ResumeReply = false, int TrailingImages = 0);
     private sealed record FocusDecision(bool Allowed);
-    private sealed record AnchorDecision(bool Matches);
+    private sealed record AnchorDecision(bool Matches, string? Reason);
     private sealed record DeliveryDecision(bool Allowed, string? ImagePath);
     private sealed record ReplyRecovery(string ContactId, string TextSha256, long ExpiresAt);
     private sealed record ReplyPlan(string Id, string Text);
@@ -590,6 +590,7 @@ internal static class GroupWorker
             }
         }
         var responsePlan = await planTask;
+        TraceWorker($"Verified incoming message reply-plan={(responsePlan.Retry ? "retry" : responsePlan.Plan is null ? "empty" : "ready")}.");
         if (responsePlan.Retry) return false;
         var plan = responsePlan.Plan;
         if (plan is null) return true;
@@ -793,7 +794,12 @@ internal static class GroupWorker
                 using var response = await SendJson(api, "background-verify-anchor",
                     new { incoming.EventId, incoming.CustomerId }, stopping);
                 response.EnsureSuccessStatusCode();
-                matches = (await response.Content.ReadFromJsonAsync<AnchorDecision>(cancellationToken: stopping))?.Matches == true;
+                var decision = await response.Content.ReadFromJsonAsync<AnchorDecision>(cancellationToken: stopping);
+                matches = decision?.Matches == true;
+                var reason = decision?.Reason is "verified" or "no-pending" or "source-unavailable" or "source-changed" or "queue-changed"
+                    ? decision.Reason : "unknown";
+                TraceWorker(matches ? "Verified incoming message local-source=verified."
+                    : $"Incoming check failed: local-source={reason}.");
             }
         }
         return matches;
