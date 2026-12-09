@@ -1517,7 +1517,7 @@ index 339e0ac..d6f5602 100644
 +            if (card != null)
 +            {
 +                SupperMouseKey.CheckDesktopInput();
-+                avatar.Click();
++                { var rect = avatar.BoundingRectangle; SupperMouseKey.MoveTo(new Point(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2)); SupperMouseKey.LeftClick(); }
 +                Retry.WhileTrue(() => FindAccountProfile(automation, main, processId) != null,
 +                    TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(100));
 +                if (FindAccountProfile(automation, main, processId) != null)
@@ -1563,7 +1563,7 @@ index 339e0ac..d6f5602 100644
 +            {
 +                if (card != null && (SupperMouseKey.CanUseDesktopInput?.Invoke() ?? true)
 +                    && FindAccountProfile(automation, main, processId) != null && VisibleElement(avatar))
-+                    avatar.Click();
++                    { var rect = avatar.BoundingRectangle; SupperMouseKey.MoveTo(new Point(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2)); SupperMouseKey.LeftClick(); }
 +            }
 +        }
 +
